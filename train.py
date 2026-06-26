@@ -39,17 +39,21 @@ from model import MaiGenerator
 # ═══════════════════════════════════════════════════════════════════════
 
 DEFAULT_CONFIG = {
-    # Model (6+8 layers, bf16, 4x downsample)
-    "d_model": 512, "enc_layers": 6, "dec_layers": 8,
+    # Model (4 enc + 8 dec, hybrid shared+MoE, ~12-14GB)
+    "d_model": 512, "enc_layers": 4, "dec_layers": 8,
     "heads": 8, "d_ff": 2048, "dropout": 0.1,
     "audio_downsample": 8,
-    # Training (bs=6, accum=2 → effective bs=12, ~22GB)
-    "batch_size": 6, "grad_accum_steps": 2,
+    # MoE: last 2 decoder layers use difficulty-conditioned MoE (4 experts)
+    "use_moe": True, "n_experts": 4,
+    "moe_layers": [6, 7],
+    # Training (bs=6, accum=2 → effective bs=12, ~12-14GB)
+    "batch_size": 2, "grad_accum_steps": 6,
     "learning_rate": 3e-4, "weight_decay": 0.01,
     "warmup_steps": 2000, "max_epochs": 100,
-    "max_chart_tokens": 2048, "max_audio_tokens": 12000,
+    "max_chart_tokens": 4096, "max_audio_tokens": 24000,
+    # 24000 audio tokens = 5min @ 75Hz (300s × 75 = 22500)
     "datasets_dir": "datasets", "cache_dir": "datasets/.train_cache",
-    "num_workers": 0, "seed": 42,  # 0 = main process only (Windows-safe)
+    "num_workers": 2, "seed": 42,  # 2 = multi-process DataLoader (server-safe)
     "log_interval": 50, "save_interval": 5,
     "checkpoint_dir": "checkpoints",
     "dtype": "bfloat16",          # bfloat16 for VRAM efficiency
@@ -257,7 +261,7 @@ def validate(model, loader, cfg, dev):
     print(f"  Val loss={avg:.4f} ppl={np.exp(avg):.1f}")
     return avg
 
-def train(config: dict, quick: bool = False):
+def train(config: dict, quick: bool = False, resume: str = None):
     set_seed(config["seed"])
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     dtype = {"bfloat16": torch.bfloat16, "float16": torch.float16,
@@ -283,7 +287,10 @@ def train(config: dict, quick: bool = False):
     model = MaiGenerator(d_model=config["d_model"], enc_layers=config["enc_layers"],
         dec_layers=config["dec_layers"], heads=config["heads"],
         d_ff=config["d_ff"], dropout=config["dropout"],
-        audio_downsample=config["audio_downsample"]).to(dev)
+        audio_downsample=config["audio_downsample"],
+        use_moe=config.get("use_moe", True),
+        n_experts=config.get("n_experts", 6),
+        moe_layers=config.get("moe_layers", None)).to(dev)
 
     # Enable gradient checkpointing
     if config["grad_checkpoint"]:
@@ -299,8 +306,20 @@ def train(config: dict, quick: bool = False):
     sch = lr_scheduler(opt, config, steps)
     scaler = torch.amp.GradScaler("cuda", enabled=(config["dtype"] == "float16"))
 
+    start_epoch = 1
     best = float("inf")
-    for ep in range(1, config["max_epochs"] + 1):
+    if resume and os.path.isfile(resume):
+        print(f"Resuming from {resume}")
+        ck = torch.load(resume, map_location=dev, weights_only=False)
+        model.load_state_dict(ck["model_state"])
+        opt.load_state_dict(ck["optimizer_state"])
+        sch.load_state_dict(ck["scheduler_state"])
+        scaler.load_state_dict(ck.get("scaler_state", {}))
+        start_epoch = ck["epoch"] + 1
+        best = ck.get("val_loss", float("inf"))
+        print(f"  Epoch={ck['epoch']}  Train_loss={ck.get('train_loss','?'):.4f}  Val_loss={best:.4f}")
+
+    for ep in range(start_epoch, config["max_epochs"] + 1):
         tl = train_epoch(model, tr_ld, opt, sch, scaler, config, ep, dev, dtype)
         vl = validate(model, vl_ld, config, dev)
         ck = {"epoch": ep, "model_state": model.state_dict(),
@@ -336,4 +355,4 @@ if __name__ == "__main__":
     if args.preprocess_only:
         preprocess_audio(cfg, args.quick)
     else:
-        train(cfg, args.quick)
+        train(cfg, args.quick, args.resume)

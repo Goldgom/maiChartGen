@@ -107,6 +107,9 @@ META_DIFF = 221     # followed by difficulty enum (0-4)
 META_LEVEL = 222    # followed by level*10 as uint8
 META_GENRE = 223    # followed by genre id
 META_END = 224      # end of metadata header
+SLD_MID = 229       # slide intermediate waypoint
+HLD_ON = 230        # hold is ongoing at this beat position (informational)
+SLD_ON = 231        # slide is ongoing at this beat position (informational)
 
 VOCAB_SIZE = 256
 
@@ -134,6 +137,9 @@ _TOKEN_NAMES: dict[int, str] = {
     META_LEVEL: "[META_LEVEL]",
     META_GENRE: "[META_GENRE]",
     META_END: "[META_END]",
+    SLD_MID: "[SLD_MID]",
+    HLD_ON: "[HLD_ON]",
+    SLD_ON: "[SLD_ON]",
 }
 for v, i in DIV_TO_ID.items():
     _TOKEN_NAMES[i] = f"div_{v}"
@@ -491,9 +497,15 @@ class MaiChartTokenizer:
         return None
 
     def _read_dur(self, tokens: list[int], start: int) -> Optional[tuple[int, int]]:
-        """Try to read DUR beat subdiv from tokens[start:]. Returns (beat, subdiv) or None."""
+        """Try to read DUR beat subdiv from tokens[start:]. Returns (beat, subdiv) or None.
+        Clamps to reasonable ranges to filter out hallucinated durations."""
         if start + 2 < len(tokens) and tokens[start] == DUR:
-            return (tokens[start + 1], tokens[start + 2])
+            beat = max(1, min(tokens[start + 1], 16))
+            subdiv = tokens[start + 2]
+            # Snap subdiv to nearest standard value
+            _VALID_SUBDIVS = [1, 2, 4, 8, 16, 32, 64]
+            subdiv = min(_VALID_SUBDIVS, key=lambda x: abs(x - subdiv))
+            return (beat, subdiv)
         return None
 
     # ── Batch ───────────────────────────────────────────────────────
@@ -584,11 +596,196 @@ def build_metadata_header(bpm: float, difficulty: int,
 
 def encode_chart_with_header(chart: Chart, bpm: float, difficulty: int,
                               level_value: float, genre: int = 0) -> list[int]:
-    """Encode a chart with metadata header prepended.
+    """Encode chart with unfolded slides (no metadata header, no EOS).
 
-    Returns: [BOS] + metadata_header + [SEP] + chart_tokens + [EOS]
+    Metadata (BPM, difficulty, level, genre) is passed as separate condition
+    inputs to the model — NOT as chart tokens. The model learns difficulty
+    from the diff_embed MoE routing, not from token-level metadata.
+
+    Returns: [BOS] + chart_tokens
     """
     tok = MaiChartTokenizer()
-    header = build_metadata_header(bpm, difficulty, level_value, genre)
     chart_tokens = tok.encode(chart, add_bos=False, add_eos=False)
-    return [BOS] + header + [SEP] + chart_tokens + [EOS]
+    chart_tokens = [t for t in chart_tokens if t != EOS]
+    chart_tokens = unfold_slides(chart_tokens)
+    chart_tokens = inject_ongoing_tokens(chart_tokens)
+    return [BOS] + chart_tokens
+
+
+def unfold_slides(tokens):
+    """Unfold multi-segment slides: each waypoint becomes its own frame.
+    SLD_BEG n sld_a sld_b sld_c SLD_END → SLD_BEG sld_a, SLD_MID sld_b, SLD_MID sld_c, SLD_END"""
+    result, i = [], 0
+    while i < len(tokens):
+        t = tokens[i]
+        if t == SLD_BEG and i + 2 < len(tokens):
+            n = tokens[i + 1]
+            if 0 < n < 32 and i + 2 + n < len(tokens):
+                pts = tokens[i + 2 : i + 2 + n]
+                result.append(SLD_BEG); result.append(pts[0])
+                for p in pts[1:-1]:
+                    result.append(SLD_MID); result.append(p)
+                if len(pts) > 1:
+                    result.append(SLD_END_TOKEN)
+                i += 2 + n + 1; continue
+        result.append(t); i += 1
+    return result
+
+
+def inject_ongoing_tokens(tokens: list[int]) -> list[int]:
+    """Insert HLD_ON/SLD_ON markers at intermediate positions where a hold/slide is active.
+
+    HLD_n DUR beat subdiv ...tokens... → HLD_ON inserted at each non-DUR position
+    while the hold is active. Same for slides.
+
+    These are informational — the model learns "a hold is ongoing here".
+    During inference they are suppressed; the engine doesn't generate them.
+    """
+    result = []
+    current_div = 4.0
+    hold_beats = 0.0      # remaining beats of active hold
+    slide_beats = 0.0     # remaining beats of active slide
+    dur_skip = 0          # skip DUR parameter tokens
+    i = 0
+
+    while i < len(tokens):
+        t = tokens[i]
+        step = 4.0 / current_div
+
+        # ── Inject ON tokens before note-level tokens ──
+        _is_note = (t >= TAP_BASE and t != DUR) or t == RST or t in ID_TO_DIV
+        if _is_note and dur_skip == 0:
+            if hold_beats > 0:
+                result.append(HLD_ON)
+                hold_beats -= step
+            if slide_beats > 0:
+                result.append(SLD_ON)
+                slide_beats -= step
+
+        # ── Track hold/slide duration ──
+        if dur_skip > 0:
+            dur_skip -= 1
+            result.append(t); i += 1
+            continue
+
+        if t in ID_TO_DIV:
+            current_div = float(ID_TO_DIV.get(t, current_div))
+        elif t == DUR:
+            dur_skip = 2
+        elif t in HLD_TO_ID:
+            # Check if followed by DUR
+            if i + 3 < len(tokens) and tokens[i + 1] == DUR:
+                beat = tokens[i + 2]
+                subdiv = max(tokens[i + 3], 1)
+                hold_beats = beat / subdiv
+        elif t == SLD_BEG:
+            # Find DUR after slide waypoints
+            j = i + 2  # skip SLD_BEG + count
+            while j < len(tokens) and tokens[j] != SLD_END_TOKEN and tokens[j] != DUR:
+                j += 1
+            if j < len(tokens) and tokens[j] == SLD_END_TOKEN:
+                j += 1  # skip SLD_END
+            if j + 2 < len(tokens) and tokens[j] == DUR:
+                beat = tokens[j + 1]
+                subdiv = max(tokens[j + 2], 1)
+                slide_beats = beat / subdiv
+
+        result.append(t)
+        i += 1
+
+    return result
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# Chart → maidata text conversion
+# ═══════════════════════════════════════════════════════════════════════
+
+def notes_to_maitext(notes, bpm=150.0):
+    """Convert TouchNote list back to maidata chart text.
+    Format: (173){4}1,2,3h[4:1],5b/8b,
+    """
+    bpm_int = int(bpm)
+    current_div = 4
+    line = f"({bpm_int})"
+    measure = []
+
+    for note in notes:
+        if note.is_end:
+            if measure:
+                line += "{" + str(current_div) + "}" + ",".join(measure) + ","
+            return line + "\nE"
+
+        if note.beat_div != current_div:
+            if measure:
+                line += "{" + str(current_div) + "}" + ",".join(measure) + ","
+                measure = []
+            else:
+                line += "{" + str(current_div) + "},"
+            current_div = note.beat_div
+
+        measure.append(_note_to_text(note))
+
+    if measure:
+        line += "{" + str(current_div) + "}" + ",".join(measure) + ","
+    return line + "\nE"
+
+
+def tokens_to_maitext(tokens, bpm=150.0):
+    """Token sequence → maidata.txt chart text."""
+    tok = MaiChartTokenizer()
+    chart = tok.decode(tokens)
+    return notes_to_maitext(chart.notes, bpm)
+
+
+def _note_to_text(note):
+    """Single TouchNote → maidata text segment."""
+    if note.is_rest:
+        return ""
+    if note.is_touch:
+        # Normalize touch regions: C1..C8 → C, others keep (B7, E2, etc.)
+        regions = []
+        for r in note.touch_regions:
+            if r.startswith("C") and len(r) > 1:
+                regions.append("C")
+            else:
+                regions.append(r)
+        text = "/".join(regions)
+        if note.is_hold and note.hold_duration:
+            text += f"h[{note.hold_duration[0]}:{note.hold_duration[1]}]"
+        return text
+
+    if note.positions:
+        text = "/".join(str(p) for p in note.positions)
+    else:
+        return ""
+
+    if note.is_hold and note.hold_duration:
+        text += f"h[{note.hold_duration[0]}:{note.hold_duration[1]}]"
+    elif note.is_break:
+        text += "b"
+    elif note.is_slide and note.slide_path and len(note.slide_path) >= 2:
+        # Multi-segment slide: all use >
+        start = note.slide_path[0]
+        seg_start = 1
+        while seg_start < len(note.slide_path) and note.slide_path[seg_start] == start:
+            seg_start += 1
+        if seg_start >= len(note.slide_path):
+            return str(start)
+        text = str(start)
+        last_pos = start
+        for p in note.slide_path[seg_start:]:
+            if p != last_pos:
+                text += ">" + str(p)
+                last_pos = p
+        dur = note.hold_duration or (4, 1)
+        text += f"[{dur[0]}:{dur[1]}]"
+    elif note.is_slide and len(note.positions) >= 2:
+        text = str(note.positions[0]) + ">" + str(note.positions[1])
+        dur = note.hold_duration or (4, 1)
+        text += f"[{dur[0]}:{dur[1]}]"
+
+    if note.firework:
+        text += "x"
+    if note.is_star:
+        text += "*"
+    return text

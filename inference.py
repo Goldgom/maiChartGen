@@ -17,9 +17,11 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from model import MaiGenerator, BOS, EOS, DIV_MAP, DUR_TOKEN
+from tqdm import tqdm
+
+from model import MaiGenerator, BOS, EOS, DIV_MAP, DUR_TOKEN, AUDIO_FRAME_RATE
 from Tokenizer.MaiTrackTokenizer import MaiTrackTokenizer
-from tokenizer import MaiChartTokenizer, build_metadata_header, PAD, SEP
+from tokenizer import MaiChartTokenizer, build_metadata_header, PAD, SEP, MASK, token_name, tokens_to_maitext, SIM_BEG, SIM_END, HLD_ON, SLD_ON, HLD_TO_ID, SLD_BEG, SLD_END_TOKEN
 from mai_parser import Difficulty, parse_maidata_file
 
 
@@ -55,10 +57,11 @@ def generate_chart(
     difficulty: int,
     level_value: float,
     genre: int = 0,
-    max_tokens: int = 2048,
+    max_tokens: int = 4096,
     temperature: float = 0.8,
     top_k: int = 50,
     top_p: float = 0.95,
+    eos_suppress: float = 1.5,
 ) -> list[int]:
     """
     Autoregressive chart generation from audio.
@@ -86,10 +89,22 @@ def generate_chart(
     audio_tokens = audio_tokens.to(device)
 
     # ── Encode audio (once) ──
+    max_len = model.audio_pos_embed.num_embeddings  # 32768
+    if audio_tokens.shape[1] > max_len:
+        audio_tokens = audio_tokens[:, :max_len]
     T_aud = audio_tokens.shape[1]
     aud = model.audio_embed(audio_tokens)
     aud = aud + model.audio_pos_embed(
         torch.arange(T_aud, device=device).unsqueeze(0))
+
+    # Downsample audio (same as training forward)
+    if model.audio_downsample > 1:
+        aud = aud.transpose(1, 2)
+        aud = model.audio_down(aud)
+        aud = aud.transpose(1, 2)
+        T_aud = aud.shape[1]
+
+    aud = model.dropout(aud)
     aud_pos = torch.arange(T_aud, device=device, dtype=torch.float32)
     for blk in model.audio_encoder:
         aud = blk(aud, positions=aud_pos)
@@ -108,35 +123,122 @@ def generate_chart(
 
     # ── Autoregressive loop ──
     tokens = [BOS]
-    current_beat = 0.0
+    diff_vec = model.diff_embed(diff_t.squeeze(-1))  # [1, d_model]
     div_value = 4.0
+    # BOS: position=0, advances 1 beat. Add 2s offset for chart start.
+    start_offset_beats = 2.0 * max(bpm, 30.0) / 60.0  # 2 seconds → beats
+    pos_cache = [0.0]
+    current_beat = 4.0 / div_value + start_offset_beats
+    skip_beat = 0
 
+    # Audio duration: account for 2-layer RVQ interleaving
+    audio_sec = audio_tokens.shape[1] / 2 / AUDIO_FRAME_RATE
+
+    # SIM tracking: limit simultaneous notes (max 2 for all difficulties)
+    max_sim = 2
+    sim_state = 0
+    sim_count = 0
+    sim_seen = 0
+
+    # Hold/Slide tracking: auto-inject HLD_ON/SLD_ON for context
+    hold_beats = 0.0
+    slide_beats = 0.0
+
+    pbar = tqdm(total=max_tokens, desc="Generating", unit="tok")
     for _ in range(max_tokens):
-        tok_t = torch.tensor([tokens], device=device)
-        T = tok_t.shape[1]
+        # ── Inject ongoing markers into context ──
+        step_tokens = list(tokens)
+        step = 4.0 / div_value
+        if hold_beats > 0:
+            step_tokens.append(HLD_ON)
+            hold_beats -= step
+        if slide_beats > 0:
+            step_tokens.append(SLD_ON)
+            slide_beats -= step
 
+        tok_t = torch.tensor([step_tokens], device=device)
         emb = model.chart_embed(tok_t) + cond
-        chart_pos = model.compute_chart_positions(tok_t, bpm_t)
-        causal = torch.triu(
-            torch.ones(T, T, device=device, dtype=torch.bool), diagonal=1)
+        n_pos = len(step_tokens)
+        chart_pos = torch.tensor([pos_cache + [pos_cache[-1]] * (n_pos - len(pos_cache))],
+                                 device=device, dtype=torch.float32)
 
         x = emb
         for blk in model.chart_decoder:
-            x = blk(x, enc_out=aud, self_positions=chart_pos[0],
-                     causal_mask=causal)
+            x = blk(x, enc_out=aud, self_positions=chart_pos,
+                     diff_emb=diff_vec)
         x = model.dec_norm(x)
 
         logits = model.output_head(x[:, -1:, :]).squeeze(0).squeeze(0)
+
+        # ── Constraints ──
+        # Model NEVER generates EOS — inference engine decides when to end.
+        logits[EOS] = float("-inf")
+
+        # Break when chart exceeds audio duration
+        chart_sec = current_beat * 60.0 / max(bpm, 30.0)
+        if chart_sec >= audio_sec:
+            pbar.update(1); pbar.set_postfix(tokens=len(tokens)+1, sec=f"{chart_sec:.0f}", end="engine")
+            tokens.append(EOS)
+            break
+
+        # ── Suppress meta/control tokens (but NOT HLD_ON/SLD_ON — engine injects) ──
+        _META = {PAD, BOS, SEP, MASK, 17} | set(range(220, 225)) | {229}
+        for t in _META:
+            logits[t] = float("-inf")
+        if sim_state == 1:
+            for t in range(max_sim + 1, 32):
+                logits[t] -= 100.0
+        elif sim_state == 2 and sim_seen >= sim_count:
+            logits[SIM_END] += 100.0
+
         next_tok = sample_token(logits, temperature, top_k, top_p)
         tokens.append(next_tok)
 
-        # Update beat position
-        if next_tok in DIV_MAP:
-            div_value = DIV_MAP[next_tok]
-        if next_tok != DUR_TOKEN:
+        # ── Track hold/slide duration (detect DUR sequence end) ──
+        # Pattern: HLD_n / SLD_END → DUR → beat → subdiv
+        if skip_beat == 0 and next_tok != DUR_TOKEN and next_tok != PAD and next_tok != EOS:
+            if len(tokens) >= 4 and tokens[-4] not in (DUR_TOKEN, PAD) and tokens[-3] == DUR_TOKEN:
+                note_tok = tokens[-4]
+                beat = tokens[-2]
+                subdiv = max(next_tok, 1)
+                if note_tok in HLD_TO_ID:
+                    hold_beats = beat / subdiv
+                elif note_tok == SLD_END_TOKEN:
+                    # Find original SLD_BEG to get actual slide duration
+                    slide_beats = beat / subdiv
+        if next_tok == SIM_BEG:
+            sim_state = 1
+        elif sim_state == 1:
+            sim_count = min(next_tok, max_sim)
+            sim_seen = 0
+            sim_state = 2 if sim_count > 0 else 0
+        elif sim_state == 2:
+            if next_tok == SIM_END:
+                sim_state = 0
+            else:
+                sim_seen += 1
+
+        # ── Record position BEFORE advancing beat (matches training order) ──
+        bpm_v = max(bpm, 30.0)
+        time_sec = current_beat * 60.0 / bpm_v
+        pos_cache.append(time_sec * AUDIO_FRAME_RATE / model.audio_downsample)
+
+        # ── Advance beat ──
+        if skip_beat > 0:
+            skip_beat -= 1
+        elif next_tok == DUR_TOKEN:
+            skip_beat = 2
+        elif next_tok in (230, 231):
+            pass  # HLD_ON, SLD_ON informational, don't advance beat
+        elif next_tok != PAD:
+            if next_tok in DIV_MAP:
+                div_value = DIV_MAP[next_tok]
             current_beat += 4.0 / div_value
-        if next_tok == EOS:
-            break
+
+        pbar.update(1)
+        if len(tokens) % 200 == 0:
+            pbar.set_postfix(tokens=len(tokens), beat=f"{current_beat:.0f}", sec=f"{chart_sec:.0f}", div=f"{div_value}")
+    pbar.close()
 
     return tokens
 
@@ -163,10 +265,12 @@ def main():
     parser.add_argument("--level", type=float, default=12.0,
                         help="Target level value")
     parser.add_argument("--genre", type=int, default=0)
-    parser.add_argument("--max-tokens", type=int, default=2048)
+    parser.add_argument("--max-tokens", type=int, default=4096)
     parser.add_argument("--temperature", type=float, default=0.8)
     parser.add_argument("--top-k", type=int, default=50)
     parser.add_argument("--top-p", type=float, default=0.95)
+    parser.add_argument("--eos-suppress", type=float, default=1.5,
+                        help="Subtract from EOS logit (0=off)")
     parser.add_argument("--output", type=str, default=None,
                         help="Output path for generated maidata.txt")
     parser.add_argument("--device", type=str, default="cuda")
@@ -184,6 +288,9 @@ def main():
         dec_layers=config.get("dec_layers", 8),
         heads=config.get("heads", 8),
         d_ff=config.get("d_ff", 2048),
+        use_moe=config.get("use_moe", True),
+        n_experts=config.get("n_experts", 6),
+        moe_layers=config.get("moe_layers", None),
     ).to(device)
     model.load_state_dict(ckpt["model_state"])
     model.eval()
@@ -232,6 +339,7 @@ def main():
         level_value=args.level, genre=args.genre,
         max_tokens=args.max_tokens,
         temperature=args.temperature, top_k=args.top_k, top_p=args.top_p,
+        eos_suppress=args.eos_suppress,
     )
 
     print(f"Generated {len(chart_tokens)} tokens")
@@ -249,15 +357,15 @@ def main():
     # ── Save ──
     if args.output:
         out_path = Path(args.output)
-        # Reconstruct maidata.txt format
+        # Convert tokens → proper maidata chart text
+        chart_text = tokens_to_maitext(chart_tokens, bpm)
         lines = [f"&title=Generated Chart",
                  f"&wholebpm={bpm}",
                  f"&artist=MaiGenerator",
                  f"&lv_{difficulty+1}={args.level}",
                  f"&inote_{difficulty+1}="]
-        # Convert tokens back to raw chart text (simplified)
-        lines.append(" ".join(chart_tok.tokens_to_str(chart_tokens).split()))
-        out_path.write_text("\n".join(lines), encoding="utf-8")
+        lines.append(chart_text)
+        out_path.write_text("\n".join(lines).rstrip("\n"), encoding="utf-8")
         print(f"\nSaved to {out_path}")
 
 
