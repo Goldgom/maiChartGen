@@ -21,11 +21,14 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+import tokenizer as chart_tokenizer
+from tokenizer import CONFIG_BASE
+
 # ═══════════════════════════════════════════════════════════════════════
 # Constants (aligned with tokenizers)
 # ═══════════════════════════════════════════════════════════════════════
 
-CHART_VOCAB_SIZE = 256       # tokenizer.py MaiChartTokenizer
+CHART_VOCAB_SIZE = chart_tokenizer.VOCAB_SIZE
 AUDIO_VOCAB_SIZE = 2051      # MaiTrackTokenizer (2-layer EnCodec)
 AUDIO_FRAME_RATE = 75        # EnCodec 24kHz / 320 stride
 
@@ -38,6 +41,59 @@ NUM_DIFFICULTIES = len(DIFF_NAMES)
 DIV_MAP = {5: 1, 6: 2, 7: 4, 8: 8, 9: 16, 10: 32,
            11: 48, 12: 64, 13: 128, 14: 192, 15: 384}
 DUR_TOKEN = 17  # [DUR] in chart vocab
+RST_TOKEN = 16
+TAP_BASE, TAP_END = 18, 26
+BRK_BASE, BRK_END = 26, 34
+HLD_BASE, HLD_END = 34, 42
+SLD_BASE, SLD_END = 42, 50
+SLD_BEG_TOKEN = 50
+SLD_END_TOKEN = 51
+SIM_BEG_TOKEN = 52
+SIM_END_TOKEN = 53
+TCH_BASE, TCH_END = 54, 95
+
+TYPE_REST = 0
+TYPE_TAP = 1
+TYPE_HOLD = 2
+TYPE_SLIDE = 3
+TYPE_BREAK = 4
+TYPE_TOUCH = 5
+TYPE_CONTROL = 6
+NUM_TOKEN_TYPES = 7
+NUM_POSITIONS = 9  # 0-7 real positions, 8 = none/control
+NUM_DIV_CLASSES = len(DIV_MAP)
+
+
+def is_timeline_token(tok: torch.Tensor) -> torch.Tensor:
+    """Tokens that correspond to one chart time slot after decoding."""
+    is_note = (((tok >= TAP_BASE) & (tok < TAP_END)) |
+               ((tok >= BRK_BASE) & (tok < BRK_END)) |
+               ((tok >= HLD_BASE) & (tok < HLD_END)) |
+               ((tok >= SLD_BASE) & (tok < SLD_END)) |
+               ((tok >= TCH_BASE) & (tok < TCH_END)) |
+               (tok >= CONFIG_BASE))
+    return (tok == RST_TOKEN) | (tok == SIM_BEG_TOKEN) | (tok == SLD_BEG_TOKEN) | is_note
+
+
+def token_structure_features(tokens: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return token type ids and 0-based position ids for structure-aware embeds."""
+    typ = torch.full_like(tokens, TYPE_CONTROL)
+    pos = torch.full_like(tokens, NUM_POSITIONS - 1)
+
+    typ = torch.where(tokens == RST_TOKEN, torch.full_like(typ, TYPE_REST), typ)
+
+    ranges = [
+        (TAP_BASE, TAP_END, TYPE_TAP),
+        (HLD_BASE, HLD_END, TYPE_HOLD),
+        (SLD_BASE, SLD_END, TYPE_SLIDE),
+        (BRK_BASE, BRK_END, TYPE_BREAK),
+        (TCH_BASE, TCH_END, TYPE_TOUCH),
+    ]
+    for start, end, token_type in ranges:
+        mask = (tokens >= start) & (tokens < end)
+        typ = torch.where(mask, torch.full_like(typ, token_type), typ)
+        pos = torch.where(mask, (tokens - start) % 8, pos)
+    return typ, pos
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -296,12 +352,12 @@ class MaiGenerator(nn.Module):
         genre:         [B, 1]       — genre index (optional)
 
     Output:
-        logits: [B, T_chart, 256] — next-token prediction
+        logits: [B, T_chart, chart_vocab] — next-token prediction
     """
 
     def __init__(self, d_model: int = 512, enc_layers: int = 6,
                  dec_layers: int = 8, heads: int = 8, d_ff: int = 2048,
-                 dropout: float = 0.1, chart_vocab: int = CHART_VOCAB_SIZE,
+                 dropout: float = 0.1, chart_vocab: int | None = None,
                  audio_vocab: int = AUDIO_VOCAB_SIZE,
                  num_genres: int = 16, max_audio_len: int = 32768,
                  audio_downsample: int = 8, use_moe: bool = True,
@@ -309,6 +365,8 @@ class MaiGenerator(nn.Module):
         """moe_layers: indices of decoder layers that use MoE (e.g. [8,9,10,11])
         Other decoder layers use shared FFN. None = all decoder layers use MoE."""
         super().__init__()
+        if chart_vocab is None:
+            chart_vocab = chart_tokenizer.VOCAB_SIZE
         self.d_model = d_model
         self.chart_vocab_size = chart_vocab
         self.audio_downsample = audio_downsample
@@ -319,6 +377,8 @@ class MaiGenerator(nn.Module):
         # Embeddings
         self.audio_embed = nn.Embedding(audio_vocab, d_model)
         self.chart_embed = nn.Embedding(chart_vocab, d_model)
+        self.chart_type_embed = nn.Embedding(NUM_TOKEN_TYPES, d_model)
+        self.chart_pos_embed = nn.Embedding(NUM_POSITIONS, d_model)
 
         # Onset feature injection
         self.onset_film = OnsetFiLM(d_model)
@@ -356,6 +416,12 @@ class MaiGenerator(nn.Module):
             for i in range(dec_layers)])
 
         self.output_head = nn.Linear(d_model, chart_vocab)
+        self.presence_head = nn.Linear(d_model, 2)
+        self.type_head = nn.Linear(d_model, NUM_TOKEN_TYPES)
+        self.position_head = nn.Linear(d_model, 8)
+        self.division_head = nn.Linear(d_model, NUM_DIV_CLASSES)
+        self.sim_head = nn.Linear(d_model, 2)
+        self.duration_head = nn.Linear(d_model, 2)
         self.enc_norm = nn.LayerNorm(d_model)
         self.dec_norm = nn.LayerNorm(d_model)
         self.dropout = nn.Dropout(dropout)
@@ -394,6 +460,9 @@ class MaiGenerator(nn.Module):
         div_values = torch.full((B,), 4.0, device=device)
         positions = torch.zeros(B, T, device=device)
         current_beat = torch.zeros(B, device=device)
+        dur_param_skip = torch.zeros(B, dtype=torch.long, device=device)
+        sim_skip = torch.zeros(B, dtype=torch.long, device=device)
+        slide_active = torch.zeros(B, dtype=torch.bool, device=device)
 
         for i in range(T):
             tok = chart_tokens[:, i]
@@ -410,11 +479,33 @@ class MaiGenerator(nn.Module):
             time_sec = current_beat * 60.0 / bpm_v
             positions[:, i] = time_sec * AUDIO_FRAME_RATE / downsample
 
-            # Advance beat (skip DUR, its params, and ON markers)
+            # Advance beat only for decoded timeline slots. SIM/SLD groups
+            # occupy one slot at their begin token; their contents are structural.
+            is_dur_param = dur_param_skip > 0
             is_dur = (tok == DUR_TOKEN)
-            is_on = (tok == 230) | (tok == 231)  # HLD_ON, SLD_ON are informational
-            current_beat = torch.where(is_dur | is_on, current_beat,
-                                       current_beat + beat_per_token)
+            in_sim_body = sim_skip > 0
+            in_slide_body = slide_active & (tok != SLD_BEG_TOKEN)
+            group_body = in_sim_body | in_slide_body
+            advances_time = is_timeline_token(tok) & ~is_dur_param & ~is_dur & ~group_body
+            current_beat = torch.where(advances_time,
+                                       current_beat + beat_per_token,
+                                       current_beat)
+
+            is_sim_beg = tok == SIM_BEG_TOKEN
+            is_sim_end = tok == SIM_END_TOKEN
+            count_after_sim_beg = is_sim_beg & (i + 1 < T)
+            next_tok = chart_tokens[:, i + 1] if i + 1 < T else torch.zeros_like(tok)
+            sim_skip = torch.where(count_after_sim_beg,
+                                   torch.clamp(next_tok + 2, min=0),
+                                   torch.clamp(sim_skip - 1, min=0))
+            sim_skip = torch.where(is_sim_end, torch.zeros_like(sim_skip), sim_skip)
+
+            slide_active = torch.where(tok == SLD_BEG_TOKEN, torch.ones_like(slide_active), slide_active)
+            slide_active = torch.where(tok == SLD_END_TOKEN, torch.zeros_like(slide_active), slide_active)
+
+            dur_param_skip = torch.where(is_dur,
+                                         torch.full_like(dur_param_skip, 2),
+                                         torch.clamp(dur_param_skip - 1, min=0))
 
         return positions
 
@@ -424,7 +515,9 @@ class MaiGenerator(nn.Module):
                 chart_tokens: torch.Tensor, bpm: torch.Tensor,
                 difficulty: torch.Tensor, level_value: torch.Tensor,
                 genre: Optional[torch.Tensor] = None,
-                onset_curve: Optional[torch.Tensor] = None) -> torch.Tensor:
+                onset_curve: Optional[torch.Tensor] = None,
+                return_aux: bool = False,
+                return_hidden: bool = False) -> torch.Tensor | dict[str, torch.Tensor]:
         """Training forward pass (teacher forcing).
 
         Returns:
@@ -446,6 +539,19 @@ class MaiGenerator(nn.Module):
             aud = aud.transpose(1, 2)  # [B, T', D]
             T_aud = aud.shape[1]
 
+        if onset_curve is None:
+            delta = torch.zeros(B, T_aud, device=device, dtype=aud.dtype)
+            if T_aud > 1:
+                delta[:, 1:] = (aud[:, 1:] - aud[:, :-1]).pow(2).mean(dim=-1).sqrt()
+                denom = delta.amax(dim=1, keepdim=True).clamp_min(1e-6)
+                delta = delta / denom
+            onset_curve = delta.unsqueeze(-1)
+        elif onset_curve.dim() == 2:
+            onset_curve = onset_curve.unsqueeze(-1)
+        if onset_curve.shape[1] != T_aud:
+            onset_curve = F.interpolate(onset_curve.transpose(1, 2), size=T_aud,
+                                        mode="linear", align_corners=False).transpose(1, 2)
+
         aud = self.dropout(aud)
         aud_pos = torch.arange(T_aud, device=device, dtype=torch.float32)
         for blk in self.audio_encoder:
@@ -455,8 +561,11 @@ class MaiGenerator(nn.Module):
         # Diff vector for decoder MoE routing
         diff_vec = self.diff_embed(difficulty.squeeze(-1))  # [B, d_model]
 
-        # Embed chart + conditions
-        emb = self.chart_embed(chart_tokens)
+        # Embed chart + structural token features + conditions
+        token_type, token_pos = token_structure_features(chart_tokens)
+        emb = (self.chart_embed(chart_tokens) +
+               self.chart_type_embed(token_type) +
+               self.chart_pos_embed(token_pos))
 
         bpm_emb = self.bpm_proj(bpm.float()).unsqueeze(1)
         diff_emb = self.diff_embed(difficulty.squeeze(-1)).unsqueeze(1)
@@ -479,7 +588,32 @@ class MaiGenerator(nn.Module):
                      diff_emb=diff_vec, onset_film=self.onset_film, onset_kv=onset_kv)
         x = self.dec_norm(x)
 
-        return self.output_head(x)
+        if return_hidden:
+            result = {"hidden": x}
+            if return_aux:
+                result.update({
+                    "presence": self.presence_head(x),
+                    "type": self.type_head(x),
+                    "position": self.position_head(x),
+                    "division": self.division_head(x),
+                    "sim": self.sim_head(x),
+                    "duration": self.duration_head(x),
+                })
+            return result
+
+        token_logits = self.output_head(x)
+        if not return_aux:
+            return token_logits
+
+        return {
+            "token": token_logits,
+            "presence": self.presence_head(x),
+            "type": self.type_head(x),
+            "position": self.position_head(x),
+            "division": self.division_head(x),
+            "sim": self.sim_head(x),
+            "duration": self.duration_head(x),
+        }
 
     @property
     def device(self) -> torch.device:

@@ -32,8 +32,8 @@ _PROJ = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_PROJ))
 sys.path.insert(0, str(_PROJ / "third_party" / "MaiMuriDX"))
 
-from model import MaiGenerator, BOS, EOS, PAD, DIV_MAP, DUR_TOKEN, AUDIO_FRAME_RATE, SIM_BEG, SIM_END
-from tokenizer import tokens_to_maitext, DUR, ID_TO_TAP, ID_TO_HLD, ID_TO_BRK, ID_TO_SLD, SLD_BEG, SLD_END_TOKEN
+from model import MaiGenerator, BOS, EOS, PAD, DIV_MAP, DUR_TOKEN, AUDIO_FRAME_RATE, is_timeline_token
+from tokenizer import tokens_to_maitext, DUR, ID_TO_TAP, ID_TO_HLD, ID_TO_BRK, ID_TO_SLD, SLD_BEG, SLD_END_TOKEN, SIM_BEG, SIM_END
 from train import (
     MaiTrainingDataset, collate_fn, set_seed, lr_scheduler,
     DEFAULT_CONFIG, preprocess_audio,
@@ -205,8 +205,10 @@ def generate_one(model, audio_tokens, bpm, difficulty, level, genre, device, max
     tokens = [BOS]
     div_value = 4.0
     pos_cache = [0.0]
-    current_beat = 4.0 / div_value  # beat AFTER BOS
+    current_beat = 0.0
     skip_beat = 0
+    sim_state = 0
+    slide_group_active = False
     # Audio duration in SECONDS (correct for 2-layer RVQ)
     audio_sec = audio_t.shape[1] / 2 / AUDIO_FRAME_RATE
 
@@ -235,14 +237,26 @@ def generate_one(model, audio_tokens, bpm, difficulty, level, genre, device, max
 
         if next_tok == EOS:
             break
+        in_sim_body = sim_state != 0
+        in_slide_body = slide_group_active and next_tok != SLD_BEG
         if skip_beat > 0:
             skip_beat -= 1
         elif next_tok == DUR_TOKEN:
             skip_beat = 2
-        elif next_tok != PAD:
-            if next_tok in DIV_MAP:
-                div_value = DIV_MAP[next_tok]
+        elif next_tok in DIV_MAP:
+            div_value = DIV_MAP[next_tok]
+        elif is_timeline_token(torch.tensor(next_tok, device=device)) and not in_sim_body and not in_slide_body:
             current_beat += 4.0 / div_value
+        if next_tok == SLD_BEG:
+            slide_group_active = True
+        elif next_tok == SLD_END_TOKEN:
+            slide_group_active = False
+        if next_tok == SIM_BEG:
+            sim_state = 1
+        elif sim_state == 1:
+            sim_state = 2
+        elif sim_state == 2 and next_tok == SIM_END:
+            sim_state = 0
 
         bpm_v = max(bpm, 30.0)
         pos_cache.append(current_beat * 60.0 / bpm_v * AUDIO_FRAME_RATE / model.audio_downsample)

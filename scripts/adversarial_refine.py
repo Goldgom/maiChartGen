@@ -32,7 +32,7 @@ _PROJ = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_PROJ))
 sys.path.insert(0, str(_PROJ / "third_party" / "MaiMuriDX"))
 
-from model import MaiGenerator, BOS, EOS, AUDIO_FRAME_RATE, DIV_MAP
+from model import MaiGenerator, BOS, EOS, AUDIO_FRAME_RATE, DIV_MAP, is_timeline_token
 from Tokenizer.MaiTrackTokenizer import MaiTrackTokenizer
 from tokenizer import tokens_to_maitext, PAD, DUR, SIM_BEG, SIM_END
 DUR_TOKEN = DUR
@@ -142,12 +142,13 @@ def generate_from_dataset(
         tokens = [BOS]
         div_value = 4.0
         pos_cache = [0.0]
-        current_beat = 4.0 / div_value
+        current_beat = 0.0
         skip_beat = 0
         audio_sec = audio_t.shape[1] / 2 / AUDIO_FRAME_RATE
         audio_beats = audio_sec * bpm / 60.0 * 1.15
         max_sim = 2
         sim_state, sim_count, sim_seen = 0, 0, 0
+        slide_group_active = False
 
         for _ in range(max_tokens):
             tok_t = torch.tensor([tokens], device=device)
@@ -176,6 +177,27 @@ def generate_from_dataset(
             next_tok = sample_token(logits, temperature)
             tokens.append(next_tok)
 
+            bpm_v = max(bpm, 30.0)
+            pos_cache.append(current_beat * 60.0 / bpm_v * AUDIO_FRAME_RATE / model.audio_downsample)
+
+            in_sim_body = sim_state != 0
+            in_slide_body = slide_group_active and next_tok != SLD_BEG
+            if next_tok == EOS:
+                break
+            if skip_beat > 0:
+                skip_beat -= 1
+            elif next_tok == DUR_TOKEN:
+                skip_beat = 2
+            elif next_tok in DIV_MAP:
+                div_value = DIV_MAP[next_tok]
+            elif is_timeline_token(torch.tensor(next_tok, device=dev)) and not in_sim_body and not in_slide_body:
+                current_beat += 4.0 / div_value
+
+            if next_tok == SLD_BEG:
+                slide_group_active = True
+            elif next_tok == SLD_END_TOKEN:
+                slide_group_active = False
+
             if next_tok == SIM_BEG:
                 sim_state = 1
             elif sim_state == 1:
@@ -186,20 +208,6 @@ def generate_from_dataset(
                 sim_state = 0 if next_tok in (SIM_END, EOS) else sim_state
                 if sim_state == 2:
                     sim_seen += 1
-
-            bpm_v = max(bpm, 30.0)
-            pos_cache.append(current_beat * 60.0 / bpm_v * AUDIO_FRAME_RATE / model.audio_downsample)
-
-            if next_tok == EOS:
-                break
-            if skip_beat > 0:
-                skip_beat -= 1
-            elif next_tok == DUR_TOKEN:
-                skip_beat = 2
-            elif next_tok != PAD:
-                if next_tok in DIV_MAP:
-                    div_value = DIV_MAP[next_tok]
-                current_beat += 4.0 / div_value
 
         # Decode
         chart_text = tokens_to_maitext(tokens, bpm)

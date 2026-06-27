@@ -18,6 +18,7 @@ Usage:
 
 from __future__ import annotations
 from dataclasses import dataclass
+import json
 from typing import Optional
 
 from mai_parser.models import Chart, TouchNote
@@ -101,7 +102,23 @@ TCH_TO_ID = _tch_map
 ID_TO_TCH = {v: k for k, v in TCH_TO_ID.items()}
 TCH_END = _idx
 
-# --- Metadata header tokens (220-228): prepended to chart for training ---
+# --- Parameter tokens (96-120): context-safe count/duration values ---
+SIM_COUNT_2 = TCH_END
+_SIM_COUNT_END = SIM_COUNT_2 + 1
+
+_DUR_NUM_VALUES = [1, 2, 3, 4, 6, 8, 12, 16]
+DUR_NUM_BASE = _SIM_COUNT_END
+DUR_NUM_TO_ID = {v: DUR_NUM_BASE + i for i, v in enumerate(_DUR_NUM_VALUES)}
+ID_TO_DUR_NUM = {v: k for k, v in DUR_NUM_TO_ID.items()}
+DUR_NUM_END = DUR_NUM_BASE + len(_DUR_NUM_VALUES)
+
+_DUR_DEN_VALUES = [1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64]
+DUR_DEN_BASE = DUR_NUM_END
+DUR_DEN_TO_ID = {v: DUR_DEN_BASE + i for i, v in enumerate(_DUR_DEN_VALUES)}
+ID_TO_DUR_DEN = {v: k for k, v in DUR_DEN_TO_ID.items()}
+DUR_DEN_END = DUR_DEN_BASE + len(_DUR_DEN_VALUES)
+
+# --- Metadata/header/helper tokens (220-231): kept for backward compatibility ---
 META_BPM = 220      # followed by BPM//2 as uint8
 META_DIFF = 221     # followed by difficulty enum (0-4)
 META_LEVEL = 222    # followed by level*10 as uint8
@@ -111,7 +128,106 @@ SLD_MID = 229       # slide intermediate waypoint
 HLD_ON = 230        # hold is ongoing at this beat position (informational)
 SLD_ON = 231        # slide is ongoing at this beat position (informational)
 
-VOCAB_SIZE = 256
+# --- Whole time-slot configuration tokens (256+) ---
+CONFIG_BASE = 256
+
+
+def _duration_pairs(max_beats: float = 4.0) -> list[tuple[int, int]]:
+    pairs: list[tuple[int, int]] = []
+    for n in _DUR_NUM_VALUES:
+        for d in _DUR_DEN_VALUES:
+            if n / d <= max_beats + 1e-9:
+                pairs.append((n, d))
+    return pairs
+
+
+CONFIG_DURATIONS = _duration_pairs(4.0)
+CONFIG_TO_ID: dict[tuple, int] = {}
+ID_TO_CONFIG: dict[int, tuple] = {}
+
+
+def _normalize_config_spec(spec) -> tuple:
+    return tuple(tuple(x) if isinstance(x, list) else x for x in spec)
+
+
+def _add_config(spec: tuple) -> int:
+    spec = _normalize_config_spec(spec)
+    if spec in CONFIG_TO_ID:
+        return CONFIG_TO_ID[spec]
+    idx = CONFIG_BASE + len(CONFIG_TO_ID)
+    CONFIG_TO_ID[spec] = idx
+    ID_TO_CONFIG[idx] = spec
+    if "_TOKEN_NAMES" in globals():
+        _TOKEN_NAMES[idx] = "cfg_" + "_".join(str(x) for x in spec)
+    global VOCAB_SIZE
+    VOCAB_SIZE = CONFIG_BASE + len(CONFIG_TO_ID)
+    if "MaiChartTokenizer" in globals():
+        MaiChartTokenizer.vocab_size = VOCAB_SIZE
+    return idx
+
+
+def _build_config_vocab() -> None:
+    # Single button/touch events.
+    for pos in range(1, 9):
+        _add_config(("tap", pos))
+        _add_config(("brk", pos))
+        for dur in CONFIG_DURATIONS:
+            _add_config(("hld", pos, dur[0], dur[1]))
+
+    for region in sorted(TCH_TO_ID):
+        _add_config(("tch", region))
+
+    # Two-note simultaneous button configurations. Holds share one duration.
+    button_types = ("tap", "brk", "hld")
+    for p1 in range(1, 9):
+        for p2 in range(p1 + 1, 9):
+            for t1 in button_types:
+                for t2 in button_types:
+                    if (t1, p1) > (t2, p2):
+                        continue
+                    if "hld" in (t1, t2):
+                        for dur in CONFIG_DURATIONS:
+                            _add_config(("pair", t1, p1, t2, p2, dur[0], dur[1]))
+                    else:
+                        _add_config(("pair", t1, p1, t2, p2))
+
+    # Common slide configurations: 2- and 3-point paths with duration.
+    for a in range(1, 9):
+        for b in range(1, 9):
+            if b == a:
+                continue
+            for dur in CONFIG_DURATIONS:
+                _add_config(("sld", a, b, dur[0], dur[1]))
+            for c in range(1, 9):
+                if c in (a, b):
+                    continue
+                for dur in CONFIG_DURATIONS:
+                    _add_config(("sld", a, b, c, dur[0], dur[1]))
+
+
+_build_config_vocab()
+
+VOCAB_SIZE = CONFIG_BASE + len(CONFIG_TO_ID)
+TOKENIZER_VERSION = 3
+
+
+def export_config_vocab() -> list[list]:
+    return [list(spec) for spec, _ in sorted(CONFIG_TO_ID.items(), key=lambda x: x[1])]
+
+
+def load_config_vocab(specs: list) -> None:
+    for spec in specs:
+        _add_config(tuple(spec))
+
+
+def save_config_vocab(path: str) -> None:
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(export_config_vocab(), f, ensure_ascii=False)
+
+
+def load_config_vocab_file(path: str) -> None:
+    with open(path, "r", encoding="utf-8") as f:
+        load_config_vocab(json.load(f))
 
 # --- Special tokens that start a multi-token group ---
 _MULTI_TOKEN_STARTS = {DUR, SLD_BEG, SLD_END_TOKEN, SIM_BEG, SIM_END}
@@ -153,11 +269,198 @@ for p, i in SLD_TO_ID.items():
     _TOKEN_NAMES[i] = f"sld_{p}"
 for t, i in TCH_TO_ID.items():
     _TOKEN_NAMES[i] = f"tch_{t}"
+_TOKEN_NAMES[SIM_COUNT_2] = "sim_count_2"
+for v, i in DUR_NUM_TO_ID.items():
+    _TOKEN_NAMES[i] = f"dur_num_{v}"
+for v, i in DUR_DEN_TO_ID.items():
+    _TOKEN_NAMES[i] = f"dur_den_{v}"
+for spec, i in CONFIG_TO_ID.items():
+    _TOKEN_NAMES[i] = "cfg_" + "_".join(str(x) for x in spec)
 
 
 def token_name(token_id: int) -> str:
     """Human-readable name for a token ID."""
     return _TOKEN_NAMES.get(token_id, f"<{token_id}>")
+
+
+def _nearest(values: list[int], value: int) -> int:
+    return min(values, key=lambda x: abs(x - value))
+
+
+def encode_duration_tokens(duration: tuple[int, int]) -> list[int]:
+    beat = _nearest(_DUR_NUM_VALUES, max(1, int(duration[0])))
+    den = _nearest(_DUR_DEN_VALUES, max(1, int(duration[1])))
+    return [DUR, DUR_NUM_TO_ID[beat], DUR_DEN_TO_ID[den]]
+
+
+def read_duration_tokens(tokens: list[int], start: int) -> Optional[tuple[int, int]]:
+    if start + 2 >= len(tokens) or tokens[start] != DUR:
+        return None
+    num_tok = tokens[start + 1]
+    den_tok = tokens[start + 2]
+    if num_tok in ID_TO_DUR_NUM and den_tok in ID_TO_DUR_DEN:
+        return ID_TO_DUR_NUM[num_tok], ID_TO_DUR_DEN[den_tok]
+
+    # Backward compatibility with old checkpoints/caches that used raw ints.
+    beat = _nearest(_DUR_NUM_VALUES, max(1, min(int(num_tok), 16)))
+    den = _nearest(_DUR_DEN_VALUES, max(1, int(den_tok)))
+    return beat, den
+
+
+def make_sim_tokens(note_tokens: list[int]) -> list[int]:
+    note_tokens = [t for t in note_tokens if t not in (PAD, BOS, EOS)]
+    if len(note_tokens) <= 1:
+        return note_tokens
+    result: list[int] = []
+    result.extend([SIM_BEG, SIM_COUNT_2, note_tokens[0], note_tokens[1], SIM_END])
+    result.extend(note_tokens[2:])
+    return result
+
+
+def _snap_config_duration(duration: tuple[int, int] | None) -> tuple[int, int]:
+    if not duration:
+        return (1, 1)
+    n = _nearest(_DUR_NUM_VALUES, max(1, int(duration[0])))
+    d = _nearest(_DUR_DEN_VALUES, max(1, int(duration[1])))
+    if n / d > 4.0:
+        return min(CONFIG_DURATIONS, key=lambda x: (abs((x[0] / x[1]) - 4.0), x[1]))
+    return n, d
+
+
+def config_token_for_note(note: TouchNote) -> int | None:
+    if note.is_rest or note.is_end:
+        return None
+    if note.is_touch and len(note.touch_regions) == 1 and not note.is_hold:
+        return CONFIG_TO_ID.get(("tch", note.touch_regions[0]))
+    if note.is_slide:
+        path = note.slide_path or note.positions
+        if len(path) >= 2:
+            dur = _snap_config_duration(note.hold_duration)
+            spec = ("sld", *path, dur[0], dur[1])
+            if spec in CONFIG_TO_ID:
+                return CONFIG_TO_ID[spec]
+        return None
+
+    if len(note.positions) == 1:
+        pos = note.positions[0]
+        if not (1 <= pos <= 8):
+            return None
+        if note.is_hold:
+            dur = _snap_config_duration(note.hold_duration)
+            return CONFIG_TO_ID.get(("hld", pos, dur[0], dur[1]))
+        if note.is_break:
+            return CONFIG_TO_ID.get(("brk", pos))
+        return CONFIG_TO_ID.get(("tap", pos))
+
+    if len(note.positions) == 2:
+        p1, p2 = sorted(note.positions)
+        if not (1 <= p1 <= 8 and 1 <= p2 <= 8):
+            return None
+        typ = "hld" if note.is_hold else "brk" if note.is_break else "tap"
+        if typ == "hld":
+            dur = _snap_config_duration(note.hold_duration)
+            return CONFIG_TO_ID.get(("pair", "hld", p1, "hld", p2, dur[0], dur[1]))
+        return CONFIG_TO_ID.get(("pair", typ, p1, typ, p2))
+
+    return None
+
+
+def learn_config_from_note(note: TouchNote) -> int | None:
+    """Register a config token from a real chart note, preserving rare shapes."""
+    if note.is_rest or note.is_end:
+        return None
+    existing = config_token_for_note(note)
+    if existing is not None:
+        return existing
+
+    if note.is_touch and note.touch_regions and not note.is_hold:
+        return _add_config(("touch_multi", *sorted(note.touch_regions)))
+
+    if note.is_slide:
+        path = note.slide_path or note.positions
+        if len(path) >= 2:
+            dur = _snap_config_duration(note.hold_duration)
+            return _add_config(("sld", *path, dur[0], dur[1]))
+        return None
+
+    if len(note.positions) >= 2:
+        positions = sorted(p for p in note.positions if 1 <= p <= 8)
+        if len(positions) < 2:
+            return None
+        typ = "hld" if note.is_hold else "brk" if note.is_break else "tap"
+        if note.is_hold:
+            dur = _snap_config_duration(note.hold_duration)
+            spec = ("multi", typ, *positions, dur[0], dur[1])
+        else:
+            spec = ("multi", typ, *positions)
+        if spec in CONFIG_TO_ID:
+            return CONFIG_TO_ID[spec]
+        if len(positions) == 2:
+            return config_token_for_note(note)
+        return _add_config(spec)
+
+    return None
+
+
+def learn_config_vocab_from_charts(charts) -> int:
+    before = len(CONFIG_TO_ID)
+    for chart in charts:
+        for note in chart.notes:
+            learn_config_from_note(note)
+    return len(CONFIG_TO_ID) - before
+
+
+def note_from_config_token(token_id: int, beat_div: int) -> TouchNote | None:
+    spec = ID_TO_CONFIG.get(token_id)
+    if spec is None:
+        return None
+    note = TouchNote(beat_div=beat_div)
+    kind = spec[0]
+    if kind == "tap":
+        note.positions = [int(spec[1])]
+    elif kind == "brk":
+        note.positions = [int(spec[1])]
+        note.is_break = True
+    elif kind == "hld":
+        note.positions = [int(spec[1])]
+        note.is_hold = True
+        note.hold_duration = (int(spec[2]), int(spec[3]))
+    elif kind == "tch":
+        note.is_touch = True
+        note.touch_regions = [str(spec[1])]
+    elif kind == "touch_multi":
+        note.is_touch = True
+        note.touch_regions = [str(x) for x in spec[1:]]
+        note.is_simultaneous = len(note.touch_regions) > 1
+    elif kind == "pair":
+        t1, p1, t2, p2 = spec[1], int(spec[2]), spec[3], int(spec[4])
+        note.positions = [p1, p2]
+        note.is_simultaneous = True
+        if t1 == "hld" or t2 == "hld":
+            note.is_hold = True
+            note.hold_duration = (int(spec[5]), int(spec[6]))
+        elif t1 == "brk" or t2 == "brk":
+            note.is_break = True
+    elif kind == "sld":
+        *path, n, d = spec[1:]
+        note.positions = [int(x) for x in path]
+        note.slide_path = list(note.positions)
+        note.is_slide = True
+        note.hold_duration = (int(n), int(d))
+    elif kind == "multi":
+        typ = spec[1]
+        if typ == "hld":
+            *positions, n, d = spec[2:]
+            note.positions = [int(x) for x in positions]
+            note.is_hold = True
+            note.hold_duration = (int(n), int(d))
+        else:
+            note.positions = [int(x) for x in spec[2:]]
+            note.is_break = typ == "brk"
+        note.is_simultaneous = len(note.positions) > 1
+    else:
+        return None
+    return note
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -224,6 +527,10 @@ class MaiChartTokenizer:
         if note.is_rest:
             return [RST]
 
+        cfg = config_token_for_note(note)
+        if cfg is not None:
+            return [cfg]
+
         # Touch note
         if note.is_touch:
             return self._encode_touch(note)
@@ -234,9 +541,7 @@ class MaiChartTokenizer:
             for pos in note.positions:
                 if 1 <= pos <= 8:
                     result.append(BRK_TO_ID[pos])
-            if len(result) > 1:
-                result = [SIM_BEG, len(result)] + result + [SIM_END]
-            return result
+            return make_sim_tokens(result)
 
         # Hold note
         if note.is_hold:
@@ -244,12 +549,9 @@ class MaiChartTokenizer:
             for pos in note.positions:
                 if 1 <= pos <= 8:
                     result.append(HLD_TO_ID[pos])
-            if len(result) > 1:
-                result = [SIM_BEG, len(result)] + result + [SIM_END]
+            result = make_sim_tokens(result)
             if note.hold_duration:
-                result.append(DUR)
-                result.append(min(note.hold_duration[0],255))
-                result.append(min(note.hold_duration[1],255))
+                result.extend(encode_duration_tokens(note.hold_duration))
             return result
 
         # Slide note
@@ -272,19 +574,16 @@ class MaiChartTokenizer:
                 result.append(SLD_TO_ID[positions[0]])
 
             if note.hold_duration:
-                result.append(DUR)
-                result.append(min(note.hold_duration[0],255))
-                result.append(min(note.hold_duration[1],255))
+                result.extend(encode_duration_tokens(note.hold_duration))
             return result
 
         # Regular tap
         if len(note.positions) > 1:
-            result = [SIM_BEG, len(note.positions)]
+            result = []
             for pos in note.positions:
                 if 1 <= pos <= 8:
                     result.append(TAP_TO_ID[pos])
-            result.append(SIM_END)
-            return result
+            return make_sim_tokens(result)
 
         # Single tap
         for pos in note.positions:
@@ -301,11 +600,9 @@ class MaiChartTokenizer:
             if tid is not None:
                 result.append(tid)
         if len(result) > 1:
-            result = [SIM_BEG, len(result)] + result + [SIM_END]
+            result = make_sim_tokens(result)
         if note.is_hold and note.hold_duration:
-            result.append(DUR)
-            result.append(min(note.hold_duration[0],255))
-            result.append(min(note.hold_duration[1],255))
+            result.extend(encode_duration_tokens(note.hold_duration))
         return result if result else [RST]
 
     # ── Decode ──────────────────────────────────────────────────────
@@ -354,6 +651,12 @@ class MaiChartTokenizer:
                 i += 1
                 continue
 
+            cfg_note = note_from_config_token(tid, current_div)
+            if cfg_note is not None:
+                notes.append(cfg_note)
+                i += 1
+                continue
+
             # Duration marker → read next 2 tokens as (beat, subdiv)
             # (handled inline in note decoding below)
 
@@ -362,6 +665,33 @@ class MaiChartTokenizer:
                 i += 1
                 if i >= len(tokens):
                     break
+                if tokens[i] in ID_TO_SLD or tokens[i] in (SLD_MID, SLD_ON):
+                    # Unfolded slide format used by training/inference:
+                    # SLD_BEG [SLD_ON] sld_a [SLD_MID/SLD_ON sld_b ...] SLD_END [DUR beat subdiv]
+                    positions = []
+                    while i < len(tokens) and tokens[i] not in (SLD_END_TOKEN, DUR, EOS):
+                        if tokens[i] in (SLD_MID, SLD_ON):
+                            i += 1
+                            continue
+                        pt = tokens[i]
+                        if pt in ID_TO_SLD:
+                            positions.append(ID_TO_SLD[pt])
+                            i += 1
+                            continue
+                        # Malformed slide: stop before consuming unrelated chart events.
+                        break
+                    if i < len(tokens) and tokens[i] == SLD_END_TOKEN:
+                        i += 1
+                    dur = self._read_dur(tokens, i)
+                    if dur:
+                        i += 3
+                    note = TouchNote(beat_div=current_div, positions=positions)
+                    note.is_slide = True
+                    note.slide_path = list(positions)
+                    if dur:
+                        note.hold_duration = dur
+                    notes.append(note)
+                    continue
                 n_pts = tokens[i]
                 i += 1
                 positions = []
@@ -392,7 +722,8 @@ class MaiChartTokenizer:
                 i += 1
                 if i >= len(tokens):
                     break
-                n_notes = tokens[i]
+                count_tok = tokens[i]
+                n_notes = 2 if count_tok == SIM_COUNT_2 else int(count_tok)
                 i += 1
                 sub_notes: list[TouchNote] = []
                 dur = None
@@ -499,14 +830,7 @@ class MaiChartTokenizer:
     def _read_dur(self, tokens: list[int], start: int) -> Optional[tuple[int, int]]:
         """Try to read DUR beat subdiv from tokens[start:]. Returns (beat, subdiv) or None.
         Clamps to reasonable ranges to filter out hallucinated durations."""
-        if start + 2 < len(tokens) and tokens[start] == DUR:
-            beat = max(1, min(tokens[start + 1], 16))
-            subdiv = tokens[start + 2]
-            # Snap subdiv to nearest standard value
-            _VALID_SUBDIVS = [1, 2, 4, 8, 16, 32, 64]
-            subdiv = min(_VALID_SUBDIVS, key=lambda x: abs(x - subdiv))
-            return (beat, subdiv)
-        return None
+        return read_duration_tokens(tokens, start)
 
     # ── Batch ───────────────────────────────────────────────────────
 
@@ -549,12 +873,36 @@ class MaiChartTokenizer:
     # ── Debug ───────────────────────────────────────────────────────
 
     def tokens_to_str(self, tokens: list[int], max_show: int = 60) -> str:
-        """Pretty-print a token sequence."""
+        """Pretty-print a token sequence with context for raw parameter ids."""
         parts = []
-        for i, tid in enumerate(tokens[:max_show]):
+        i = 0
+        shown = 0
+        while i < len(tokens) and shown < max_show:
+            tid = tokens[i]
+            if tid == DUR and i + 2 < len(tokens):
+                parts.append("[DUR]")
+                shown += 1
+                if shown < max_show:
+                    parts.append(token_name(tokens[i + 1]))
+                    shown += 1
+                if shown < max_show:
+                    parts.append(token_name(tokens[i + 2]))
+                    shown += 1
+                i += 3
+                continue
+            if tid == SIM_BEG and i + 1 < len(tokens):
+                parts.append("[SIM_BEG]")
+                shown += 1
+                if shown < max_show:
+                    parts.append(token_name(tokens[i + 1]))
+                    shown += 1
+                i += 2
+                continue
             parts.append(token_name(tid))
-        if len(tokens) > max_show:
-            parts.append(f"... ({len(tokens) - max_show} more)")
+            shown += 1
+            i += 1
+        if i < len(tokens):
+            parts.append(f"... ({len(tokens) - i} more)")
         return " ".join(parts)
 
     def print_tokens(self, tokens: list[int], max_show: int = 60) -> None:
@@ -596,25 +944,33 @@ def build_metadata_header(bpm: float, difficulty: int,
 
 def encode_chart_with_header(chart: Chart, bpm: float, difficulty: int,
                               level_value: float, genre: int = 0) -> list[int]:
-    """Encode chart with unfolded slides (no metadata header, no EOS).
+    """Encode chart with grammar-friendly slides (no metadata header, no EOS).
 
     Metadata (BPM, difficulty, level, genre) is passed as separate condition
     inputs to the model — NOT as chart tokens. The model learns difficulty
     from the diff_embed MoE routing, not from token-level metadata.
 
+    HLD_ON/SLD_ON and SLD_MID are inference context/helper tokens, not targets.
+
     Returns: [BOS] + chart_tokens
     """
     tok = MaiChartTokenizer()
     chart_tokens = tok.encode(chart, add_bos=False, add_eos=False)
-    chart_tokens = [t for t in chart_tokens if t != EOS]
+    # add_eos=False avoids appending a synthetic EOS, but parsed charts may
+    # contain a terminal end note. Strip only terminal EOS tokens: raw numeric
+    # values 1/2 are also used as SIM counts, so removing all EOS ids corrupts
+    # simultaneous groups.
+    while chart_tokens and chart_tokens[-1] == EOS:
+        chart_tokens.pop()
     chart_tokens = unfold_slides(chart_tokens)
-    chart_tokens = inject_ongoing_tokens(chart_tokens)
     return [BOS] + chart_tokens
 
 
 def unfold_slides(tokens):
-    """Unfold multi-segment slides: each waypoint becomes its own frame.
-    SLD_BEG n sld_a sld_b sld_c SLD_END → SLD_BEG sld_a, SLD_MID sld_b, SLD_MID sld_c, SLD_END"""
+    """Unfold multi-segment slides into grammar-friendly waypoint tokens.
+
+    SLD_BEG n sld_a sld_b sld_c SLD_END → SLD_BEG sld_a sld_b sld_c SLD_END
+    """
     result, i = [], 0
     while i < len(tokens):
         t = tokens[i]
@@ -622,11 +978,9 @@ def unfold_slides(tokens):
             n = tokens[i + 1]
             if 0 < n < 32 and i + 2 + n < len(tokens):
                 pts = tokens[i + 2 : i + 2 + n]
-                result.append(SLD_BEG); result.append(pts[0])
-                for p in pts[1:-1]:
-                    result.append(SLD_MID); result.append(p)
-                if len(pts) > 1:
-                    result.append(SLD_END_TOKEN)
+                result.append(SLD_BEG)
+                result.extend(pts)
+                result.append(SLD_END_TOKEN)
                 i += 2 + n + 1; continue
         result.append(t); i += 1
     return result

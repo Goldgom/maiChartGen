@@ -209,9 +209,10 @@ class MaiTrackTokenizer:
         if wav.shape[1] != 1:
             wav = wav.mean(dim=1, keepdim=True)
 
-        # Encode with EnCodec
+        # Encode with EnCodec. Long files are returned as multiple chunks;
+        # concatenate them so token length reflects the full track duration.
         encoded = self._model.encode(wav)
-        codes = encoded[0][0]  # [B, n_q, T]
+        codes = torch.cat([frame_codes for frame_codes, _ in encoded], dim=-1)  # [B, n_q, T]
         codes = codes[0, :n_layers, :]  # [n_layers, T]
 
         # Convert to flat token list
