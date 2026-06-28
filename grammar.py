@@ -4,8 +4,6 @@ from dataclasses import dataclass, field
 from enum import Enum, auto
 
 import torch
-
-from model import DIV_MAP
 from tokenizer import (
     BOS, EOS, HLD_ON, MASK, META_BPM, META_END, PAD, RST, SEP, SLD_MID, SLD_ON,
     BRK_TO_ID, DUR, HLD_TO_ID, ID_TO_DIV, SIM_BEG, SIM_END, SLD_BEG,
@@ -73,7 +71,11 @@ class ChartGrammarState:
 
     def __post_init__(self) -> None:
         self.allowed_div_tokens = {
+<<<<<<< HEAD
             div_id for div_id, div_value in DIV_MAP.items()
+=======
+            div_id for div_id, div_value in ID_TO_DIV.items()
+>>>>>>> 9d7965c (6)
             if div_value >= self.min_division
         }
 

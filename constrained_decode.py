@@ -239,8 +239,8 @@ class DecodeState:
             self.skip_beat -= 1
         elif tok == DUR_TOKEN:
             self.skip_beat = 2
-        elif tok in DIV_MAP:
-            self.div_value = float(DIV_MAP[tok])
+        elif tok in ID_TO_DIV:
+            self.div_value = float(ID_TO_DIV[tok])
         elif is_timeline_token(torch.tensor(tok)) and not in_sim_body and not in_slide_body:
             self.current_beat += 4.0 / max(self.div_value, 1.0)
 
