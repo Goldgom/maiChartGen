@@ -11,7 +11,7 @@ from tokenizer import (
     BRK_TO_ID, DUR, HLD_TO_ID, ID_TO_DIV, SIM_BEG, SIM_END, SLD_BEG,
     SLD_END_TOKEN, SLD_TO_ID, TAP_TO_ID, TCH_TO_ID,
     SIM_COUNT_2, DUR_NUM_TO_ID, DUR_DEN_TO_ID,
-    CONFIG_TO_ID,
+    CONFIG_BASE,
 )
 
 
@@ -32,7 +32,6 @@ NOTE_TOKENS = (
     | set(SLD_TO_ID.values())
     | set(TCH_TO_ID.values())
 )
-CONFIG_TOKENS = set(CONFIG_TO_ID.values())
 HOLD_TOKENS = set(HLD_TO_ID.values())
 SLIDE_POINT_TOKENS = set(SLD_TO_ID.values())
 META_TOKENS = set(range(META_BPM, META_END + 1))
@@ -43,6 +42,13 @@ ENGINE_ONLY_TOKENS = {PAD, BOS, EOS, SEP, MASK, HLD_ON, SLD_ON, SLD_MID} | META_
 # absurdly long holds/slides.
 VALID_DUR_NUMS = set(DUR_NUM_TO_ID.values())
 VALID_DUR_DENS = set(DUR_DEN_TO_ID.values())
+
+
+def config_tokens() -> set[int]:
+    # Config vocab can be extended after importing this module when a checkpoint
+    # loads its learned config_vocab. Keep this dynamic instead of freezing at import.
+    import tokenizer as chart_tokenizer
+    return set(chart_tokenizer.ID_TO_CONFIG.keys())
 
 
 @dataclass
@@ -95,7 +101,7 @@ class ChartGrammarState:
                 allowed.add(SLD_END_TOKEN)
             return allowed
 
-        allowed = {RST, SIM_BEG, SLD_BEG} | NOTE_TOKENS | CONFIG_TOKENS | self.allowed_div_tokens
+        allowed = {RST, SIM_BEG, SLD_BEG} | NOTE_TOKENS | config_tokens() | self.allowed_div_tokens
         return allowed - ENGINE_ONLY_TOKENS
 
     def apply_logits_mask(self, logits: torch.Tensor) -> torch.Tensor:
@@ -167,7 +173,7 @@ class ChartGrammarState:
             self.mode = GrammarMode.DUR_NUM
         elif token in ID_TO_DIV:
             return
-        elif token == RST or token in NOTE_TOKENS:
+        elif token == RST or token in NOTE_TOKENS or token >= CONFIG_BASE:
             self.last_event_token = token
             if token in HOLD_TOKENS:
                 self.mode = GrammarMode.NEED_DUR

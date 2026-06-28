@@ -64,6 +64,16 @@ NUM_POSITIONS = 9  # 0-7 real positions, 8 = none/control
 NUM_DIV_CLASSES = len(DIV_MAP)
 
 
+def _sdpa(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
+          dropout_p: float = 0.0, is_causal: bool = False) -> torch.Tensor:
+    """Use PyTorch SDPA so CUDA can pick Flash/mem-efficient attention kernels."""
+    return F.scaled_dot_product_attention(
+        q, k, v,
+        dropout_p=dropout_p if torch.is_grad_enabled() else 0.0,
+        is_causal=is_causal,
+    )
+
+
 def is_timeline_token(tok: torch.Tensor) -> torch.Tensor:
     """Tokens that correspond to one chart time slot after decoding."""
     is_note = (((tok >= TAP_BASE) & (tok < TAP_END)) |
@@ -223,18 +233,23 @@ class EncoderBlock(nn.Module):
         K = self.k_proj(x_norm).view(B, T, self.heads, self.head_dim).transpose(1, 2)
         V = self.v_proj(x_norm).view(B, T, self.heads, self.head_dim).transpose(1, 2)
 
-        # RoPE time-aligned positions (manual attn → no FlashAttention bug)
+        # RoPE time-aligned positions.
         if positions is not None:
             Q = self.rope(Q, positions)
             K = self.rope(K, positions)
 
-        # Attention
-        scores = torch.matmul(Q, K.transpose(-2, -1)) / (self.head_dim ** 0.5)
         if mask is not None:
-            scores = scores.masked_fill(~mask, float("-inf"))
-
-        attn = self.dropout(F.softmax(scores, dim=-1))
-        attn_out = torch.matmul(attn, V).transpose(1, 2).contiguous().view(B, T, D)
+            attn_mask = mask
+            if attn_mask.dtype != torch.bool:
+                attn_mask = attn_mask.to(torch.bool)
+            attn_out = F.scaled_dot_product_attention(
+                Q, K, V,
+                attn_mask=attn_mask,
+                dropout_p=self.dropout.p if self.training else 0.0,
+            )
+        else:
+            attn_out = _sdpa(Q, K, V, self.dropout.p if self.training else 0.0)
+        attn_out = attn_out.transpose(1, 2).contiguous().view(B, T, D)
         x = residual + self.dropout(self.out_proj(attn_out))
 
         residual = x
@@ -247,7 +262,10 @@ class EncoderBlock(nn.Module):
 # ═══════════════════════════════════════════════════════════════════════
 
 class DecoderBlock(nn.Module):
-    """Pre-LN decoder: Causal Self-Attn + Cross-Attn + FFN."""
+    """Pre-LN decoder: Causal Self-Attn + Cross-Attn + FFN.
+    
+    Supports KV-cache for fast autoregressive inference.
+    """
 
     def __init__(self, d_model: int = 512, heads: int = 8,
                  d_ff: int = 2048, dropout: float = 0.1,
@@ -285,10 +303,27 @@ class DecoderBlock(nn.Module):
         self.norm3 = nn.LayerNorm(d_model)
         self.dropout = nn.Dropout(dropout)
 
+    def _init_self_kv_cache(self, batch_size: int, max_len: int, device):
+        """Pre-allocate self-attention KV cache: tuple of (K, V) tensors."""
+        D = self.head_dim
+        H = self.heads
+        self._self_k_cache = torch.zeros(batch_size, H, max_len, D, device=device)
+        self._self_v_cache = torch.zeros(batch_size, H, max_len, D, device=device)
+        self._self_cache_len = 0
+
+    def _init_cross_kv_cache(self, enc_out: torch.Tensor):
+        """Precompute cross-attention K, V from encoder output (fixed during generation).
+        Note: enc_out is the raw encoder output, NOT pre-normed (norm2 is for decoder hidden)."""
+        B, T_enc, D = enc_out.shape
+        Kc = self.cross_k(enc_out).view(B, T_enc, self.heads, self.head_dim).transpose(1, 2)
+        Vc = self.cross_v(enc_out).view(B, T_enc, self.heads, self.head_dim).transpose(1, 2)
+        self._cross_k_cache = Kc
+        self._cross_v_cache = Vc
+
     def forward(self, x, enc_out, self_positions=None, diff_emb=None,
-                onset_film=None, onset_kv=None):
+                onset_film=None, onset_kv=None,
+                use_cache: bool = False):
         B, T_dec, D = x.shape
-        T_enc = enc_out.shape[1]
 
         # ── Causal Self-Attn ──
         residual = x
@@ -297,35 +332,45 @@ class DecoderBlock(nn.Module):
         K = self.k_proj(x_norm).view(B, T_dec, self.heads, self.head_dim).transpose(1, 2)
         V = self.v_proj(x_norm).view(B, T_dec, self.heads, self.head_dim).transpose(1, 2)
 
-        # RoPE time-aligned positions
+        # RoPE time-aligned positions (full sequence positions for cache mode)
         if self_positions is not None:
             Q = self.rope(Q, self_positions)
             K = self.rope(K, self_positions)
 
-        scores = torch.matmul(Q, K.transpose(-2, -1)) / (self.head_dim ** 0.5)
-        causal = torch.triu(torch.ones(T_dec, T_dec, device=x.device, dtype=torch.bool), diagonal=1)
-        scores = scores.masked_fill(causal, float("-inf"))
-        attn = self.dropout(F.softmax(scores, dim=-1))
+        if use_cache and hasattr(self, '_self_k_cache'):
+            # Append new K, V to cache
+            cache_len = self._self_cache_len
+            new_len = T_dec
+            self._self_k_cache[:, :, cache_len:cache_len + new_len] = K
+            self._self_v_cache[:, :, cache_len:cache_len + new_len] = V
+            K = self._self_k_cache[:, :, :cache_len + new_len]
+            V = self._self_v_cache[:, :, :cache_len + new_len]
+            self._self_cache_len = cache_len + new_len
+
+        attn = _sdpa(Q, K, V, self.dropout.p if self.training else 0.0,
+                     is_causal=(not use_cache))
         x = residual + self.dropout(self.out_proj(
-            torch.matmul(attn, V).transpose(1, 2).contiguous().view(B, T_dec, D)))
+            attn.transpose(1, 2).contiguous().view(B, T_dec, D)))
 
         # ── Cross-Attn (with optional OnsetFiLM modulation) ──
         residual = x
         x_norm = self.norm2(x)
         Qc = self.cross_q(x_norm).view(B, T_dec, self.heads, self.head_dim).transpose(1, 2)
 
-        # Apply OnsetFiLM to encoder output before K/V projection
-        _enc = enc_out
-        if onset_film is not None and onset_kv is not None:
-            _enc = onset_film(_enc, onset_kv)
+        if use_cache and hasattr(self, '_cross_k_cache'):
+            Kc = self._cross_k_cache
+            Vc = self._cross_v_cache
+        else:
+            _enc = enc_out
+            if onset_film is not None and onset_kv is not None:
+                _enc = onset_film(_enc, onset_kv)
+            T_enc = _enc.shape[1]
+            Kc = self.cross_k(_enc).view(B, T_enc, self.heads, self.head_dim).transpose(1, 2)
+            Vc = self.cross_v(_enc).view(B, T_enc, self.heads, self.head_dim).transpose(1, 2)
 
-        Kc = self.cross_k(_enc).view(B, T_enc, self.heads, self.head_dim).transpose(1, 2)
-        Vc = self.cross_v(_enc).view(B, T_enc, self.heads, self.head_dim).transpose(1, 2)
-
-        scores_c = torch.matmul(Qc, Kc.transpose(-2, -1)) / (self.head_dim ** 0.5)
-        attn_c = self.dropout(F.softmax(scores_c, dim=-1))
+        attn_c = _sdpa(Qc, Kc, Vc, self.dropout.p if self.training else 0.0)
         x = residual + self.dropout(self.cross_out(
-            torch.matmul(attn_c, Vc).transpose(1, 2).contiguous().view(B, T_dec, D)))
+            attn_c.transpose(1, 2).contiguous().view(B, T_dec, D)))
 
         # ── FFN ──
         residual = x
@@ -436,6 +481,18 @@ class MaiGenerator(nn.Module):
                     nn.init.zeros_(m.bias)
             elif isinstance(m, nn.Embedding):
                 nn.init.normal_(m.weight, std=0.02)
+
+    def init_kv_cache(self, batch_size: int, max_len: int, enc_out: torch.Tensor):
+        """Initialize KV caches for all decoder blocks. Call before incremental generation.
+        
+        Args:
+            batch_size: Batch size (usually 1 for inference).
+            max_len: Maximum generation length for pre-allocation.
+            enc_out: Encoder output [B, T_enc, D] for cross-attention cache.
+        """
+        for blk in self.chart_decoder:
+            blk._init_self_kv_cache(batch_size, max_len, enc_out.device)
+            blk._init_cross_kv_cache(enc_out)
 
     # ── Time-aligned positions (核心) ──────────────────────────────
 

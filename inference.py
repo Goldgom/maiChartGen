@@ -21,7 +21,7 @@ from tqdm import tqdm
 
 from model import MaiGenerator, BOS, EOS, DUR_TOKEN, AUDIO_FRAME_RATE
 from Tokenizer.MaiTrackTokenizer import MaiTrackTokenizer
-from tokenizer import MaiChartTokenizer, tokens_to_maitext, PAD, SIM_BEG
+from tokenizer import MaiChartTokenizer, tokens_to_maitext, PAD, SIM_BEG, RST
 from tokenizer import ID_TO_DUR_NUM, ID_TO_DUR_DEN, DUR_NUM_TO_ID, DUR_DEN_TO_ID
 from tokenizer import load_config_vocab
 from mai_parser import Difficulty, parse_maidata_file
@@ -32,8 +32,23 @@ from constrained_decode import (
 
 
 def sample_token(logits: torch.Tensor, temperature: float = 0.8,
-                 top_k: int = 50, top_p: float = 0.95) -> int:
-    """Sample a token with temperature, top-k, top-p."""
+                 top_k: int = 50, top_p: float = 0.95,
+                 repetition_penalty: float = 1.0,
+                 prev_tokens: list[int] | None = None,
+                 penalty_window: int = 50) -> int:
+    """Sample a token with temperature, top-k, top-p, and repetition penalty.
+
+    Args:
+        repetition_penalty: >1.0 penalizes repeated tokens; 1.0 = off.
+        prev_tokens: Recent token history for repetition detection.
+        penalty_window: How many recent tokens to check for repeats.
+    """
+    # Repetition penalty: reduce logits for tokens that appear in recent history
+    if repetition_penalty > 1.0 and prev_tokens:
+        recent = set(prev_tokens[-penalty_window:])
+        for tok in recent:
+            logits[tok] = logits[tok] / repetition_penalty
+
     logits = logits / max(temperature, 1e-8)
     logits = torch.nan_to_num(logits, nan=-1e9, posinf=1e9, neginf=-1e9)
 
@@ -55,7 +70,7 @@ def sample_token(logits: torch.Tensor, temperature: float = 0.8,
     return torch.multinomial(probs, 1).item()
 
 
-@torch.no_grad()
+@torch.inference_mode()
 def generate_chart(
     model: MaiGenerator,
     audio_tokens: torch.Tensor,
@@ -72,9 +87,12 @@ def generate_chart(
     max_duration_beats: float = 4.0,
     max_sim: int = 2,
     sim_penalty: float = 1.0,
+    repetition_penalty: float = 1.0,
+    rest_streak_penalty: float = 0.0,
+    rest_streak_threshold: int = 4,
 ) -> list[int]:
     """
-    Autoregressive chart generation from audio.
+    Autoregressive chart generation from audio (with KV-cache for speed).
 
     Args:
         model: Trained MaiGenerator.
@@ -93,6 +111,7 @@ def generate_chart(
     """
     model.eval()
     device = next(model.parameters()).device
+    param_dtype = next(model.parameters()).dtype
 
     if audio_tokens.dim() == 1:
         audio_tokens = audio_tokens.unsqueeze(0)
@@ -121,9 +140,9 @@ def generate_chart(
     aud = model.enc_norm(aud)
 
     # ── Conditions ──
-    bpm_t = torch.tensor([[bpm]], device=device, dtype=torch.float32)
+    bpm_t = torch.tensor([[bpm]], device=device, dtype=param_dtype)
     diff_t = torch.tensor([[difficulty]], device=device)
-    level_t = torch.tensor([[level_value]], device=device, dtype=torch.float32)
+    level_t = torch.tensor([[level_value]], device=device, dtype=param_dtype)
     genre_t = torch.tensor([[genre]], device=device)
 
     cond = (model.bpm_proj(bpm_t).unsqueeze(1) +
@@ -131,19 +150,31 @@ def generate_chart(
             model.level_proj(level_t).unsqueeze(1) +
             model.genre_embed(genre_t.squeeze(-1)).unsqueeze(1))
 
-    # ── Autoregressive loop ──
-    tokens = [BOS]
     diff_vec = model.diff_embed(diff_t.squeeze(-1))  # [1, d_model]
-    # BOS is structural. Add a small offset so the first generated event does
-    # not land exactly at audio time 0.
-    start_offset_beats = 2.0 * max(bpm, 30.0) / 60.0  # 2 seconds → beats
-    pos_cache = [0.0]
 
-    # Total beats: traverse the entire track according to BPM
+    # Total beats
     audio_duration_sec = audio_tokens.shape[1] / 2 / AUDIO_FRAME_RATE
     total_beats = audio_duration_sec * bpm / 60.0
+    start_offset_beats = 2.0 * max(bpm, 30.0) / 60.0
     print(f"Track: {audio_duration_sec:.0f}s = {total_beats:.0f} beats @ {bpm} BPM  (start at beat {start_offset_beats:.1f})")
 
+    # ── Init KV-cache ──
+    model.init_kv_cache(batch_size=1, max_len=max_tokens + 1, enc_out=aud)
+
+    # ── Prefill with BOS token ──
+    tokens = [BOS]
+    pos_cache = [0.0]
+
+    tok_t = torch.tensor([[BOS]], device=device)
+    emb = model.chart_embed(tok_t) + cond  # cond adds batch, tok_t is [1,1]
+    chart_pos = torch.tensor([[0.0]], device=device, dtype=torch.float32)
+
+    x = emb
+    for blk in model.chart_decoder:
+        x = blk(x, enc_out=aud, self_positions=chart_pos,
+                 diff_emb=diff_vec, use_cache=True)
+
+    # ── Autoregressive loop (KV-cached, one token at a time) ──
     decode_state = DecodeState(
         bpm=bpm,
         total_beats=total_beats,
@@ -154,48 +185,39 @@ def generate_chart(
     )
 
     pbar = tqdm(total=max_tokens, desc="Generating", unit="tok")
-    for _ in range(max_tokens):
-        # Event-based representation: holds/slides are declared once with
-        # DUR; no continuation tokens are injected into decoder context.
-        step_tokens = list(tokens)
-
-        tok_t = torch.tensor([step_tokens], device=device)
-        emb = model.chart_embed(tok_t) + cond
-        n_pos = len(step_tokens)
-        chart_pos = torch.tensor([pos_cache + [pos_cache[-1]] * (n_pos - len(pos_cache))],
-                                 device=device, dtype=torch.float32)
-
-        x = emb
-        for blk in model.chart_decoder:
-            x = blk(x, enc_out=aud, self_positions=chart_pos,
-                     diff_emb=diff_vec)
-        x = model.dec_norm(x)
-
-        logits = model.output_head(x[:, -1:, :]).squeeze(0).squeeze(0)
+    for step_idx in range(max_tokens):
+        x_last = model.dec_norm(x[:, -1:, :])
+        logits = model.output_head(x_last).squeeze(0).squeeze(0)
 
         # ── Constraints ──
-        # Model NEVER generates EOS — inference engine decides when to end.
         logits[EOS] = float("-inf")
 
-        # Break when chart traverses entire track (beat-driven)
         if decode_state.current_beat >= total_beats:
             pbar.update(1); pbar.set_postfix(tokens=len(tokens)+1, beat=f"{decode_state.current_beat:.0f}/{total_beats:.0f}", end="track")
             tokens.append(EOS)
             break
 
-        allowed = decode_state.allowed_tokens()
-        if not allowed:
+        logits = decode_state.apply_logits_mask(logits)
+        if decode_state.can_start_sim() and SIM_BEG < logits.numel():
+            logits[SIM_BEG] -= sim_penalty
+        if not torch.isfinite(logits).any():
             pbar.update(1); pbar.set_postfix(tokens=len(tokens)+1, beat=f"{decode_state.current_beat:.0f}/{total_beats:.0f}", end="no_legal")
             tokens.append(EOS)
             break
-        if SIM_BEG in allowed:
-            logits[SIM_BEG] -= sim_penalty
-        logits = decode_state.apply_logits_mask(logits)
 
-        next_tok = sample_token(logits, temperature, top_k, top_p)
+        # ── Rest-streak penalty: if last N notes are all rests, suppress RST ──
+        if rest_streak_penalty > 0 and len(tokens) >= rest_streak_threshold:
+            recent = tokens[-rest_streak_threshold:]
+            # Check if recent tokens are all RST (not counting structural tokens like DUR/SIM etc.)
+            if all(t == RST for t in recent):
+                logits[RST] -= rest_streak_penalty
+
+        next_tok = sample_token(logits, temperature, top_k, top_p,
+                                repetition_penalty=repetition_penalty,
+                                prev_tokens=tokens)
         tokens.append(next_tok)
 
-        # ── Snap duration as soon as DUR beat/subdiv is complete ──
+        # ── Snap duration ──
         if len(tokens) >= 4 and tokens[-4] not in (DUR_TOKEN, PAD) and tokens[-3] == DUR_TOKEN:
             raw_num = ID_TO_DUR_NUM.get(tokens[-2], tokens[-2])
             raw_den = ID_TO_DUR_DEN.get(next_tok, max(next_tok, 1))
@@ -204,12 +226,24 @@ def generate_chart(
                                           decode_state.max_duration_beats)
             tokens[-2], tokens[-1] = DUR_NUM_TO_ID[beat], DUR_DEN_TO_ID[subdiv]
             next_tok = tokens[-1]
-        # ── Record position BEFORE advancing beat (matches training order) ──
+
+        # ── Record position ──
         bpm_v = max(bpm, 30.0)
         time_sec = decode_state.current_beat * 60.0 / bpm_v
-        pos_cache.append(time_sec * AUDIO_FRAME_RATE / model.audio_downsample)
+        new_pos = time_sec * AUDIO_FRAME_RATE / model.audio_downsample
+        pos_cache.append(new_pos)
 
         decode_state.step(next_tok)
+
+        # ── Incremental decoder step (KV-cached) ──
+        tok_t = torch.tensor([[next_tok]], device=device)
+        emb = model.chart_embed(tok_t) + cond
+        chart_pos = torch.tensor([[new_pos]], device=device, dtype=torch.float32)
+
+        x = emb
+        for blk in model.chart_decoder:
+            x = blk(x, enc_out=aud, self_positions=chart_pos,
+                     diff_emb=diff_vec, use_cache=True)
 
         pbar.update(1)
         if len(tokens) % 200 == 0:
@@ -258,9 +292,20 @@ def main():
                         help="Maximum simultaneous press count")
     parser.add_argument("--sim-penalty", type=float, default=1.0,
                         help="Subtract from SIM_BEG logit before constrained sampling")
+    parser.add_argument("--rep-penalty", type=float, default=1.0,
+                        help="Repetition penalty (>1.0=penalize repeats, 1.0=off)")
+    parser.add_argument("--rest-streak-penalty", type=float, default=0.0,
+                        help="Penalize RST when last N tokens are all rests (try 2.0-5.0)")
+    parser.add_argument("--rest-streak-threshold", type=int, default=4,
+                        help="Consecutive RSTs before applying rest-streak-penalty")
     parser.add_argument("--output", type=str, default=None,
                         help="Output path for generated maidata.txt")
     parser.add_argument("--device", type=str, default="cuda")
+    parser.add_argument("--precision", type=str, default="float32",
+                        choices=["float32", "float16", "bfloat16"],
+                        help="Model precision (float16/bfloat16 ≈2x faster on supported GPUs)")
+    parser.add_argument("--compile", action="store_true",
+                        help="Use torch.compile for faster execution (PyTorch 2.0+)")
     args = parser.parse_args()
 
     device = torch.device(args.device if torch.cuda.is_available() else "cpu")
@@ -271,6 +316,7 @@ def main():
     config = ckpt.get("config", {})
     if "config_vocab" in config:
         load_config_vocab(config["config_vocab"])
+        print(f"Loaded config vocab: total={MaiChartTokenizer.vocab_size}")
     model = MaiGenerator(
         d_model=config.get("d_model", 512),
         enc_layers=config.get("enc_layers", 6),
@@ -296,6 +342,20 @@ def main():
         print(f"Model warm-start: ignored {len(incompatible.unexpected_keys)} checkpoint params")
     model.eval()
     print(f"Model loaded (epoch {ckpt.get('epoch', '?')})")
+
+    # ── Precision ──
+    if args.precision != "float32":
+        dt = {"float16": torch.float16, "bfloat16": torch.bfloat16}[args.precision]
+        model = model.to(dtype=dt)
+        print(f"Precision: {args.precision}")
+
+    # ── torch.compile ──
+    if args.compile:
+        try:
+            model = torch.compile(model, mode="reduce-overhead")
+            print("Model compiled with torch.compile (reduce-overhead)")
+        except Exception as e:
+            print(f"torch.compile failed: {e}, continuing without compile")
 
     # ── Load / tokenize audio ──
     audio_tok = MaiTrackTokenizer(n_layers=2, device=str(device))
@@ -345,6 +405,9 @@ def main():
         max_duration_beats=args.max_duration_beats,
         max_sim=args.max_sim,
         sim_penalty=args.sim_penalty,
+        repetition_penalty=args.rep_penalty,
+        rest_streak_penalty=args.rest_streak_penalty,
+        rest_streak_threshold=args.rest_streak_threshold,
     )
 
     print(f"Generated {len(chart_tokens)} tokens")

@@ -10,7 +10,7 @@ from grammar import NOTE_TOKENS
 from tokenizer import (
     BOS, EOS, PAD, RST, DUR, HLD_TO_ID, ID_TO_DIV, SIM_BEG, SIM_END, SLD_BEG,
     SLD_END_TOKEN, SIM_COUNT_2, DUR_NUM_TO_ID, ID_TO_DUR_NUM, DUR_DEN_TO_ID,
-    ID_TO_DUR_DEN,
+    ID_TO_DUR_DEN, CONFIG_TO_ID, ID_TO_CONFIG,
 )
 
 
@@ -35,6 +35,29 @@ def snap_duration(beat: int, subdiv: int, max_beats: float,
     return min(candidates, key=lambda x: (abs((x[0] / x[1]) - raw), x[1], x[0]))
 
 
+def _config_duration_beats(spec: tuple) -> float:
+    if not spec:
+        return 0.0
+    kind = spec[0]
+    if kind in ("hld", "sld") and len(spec) >= 4:
+        return max(float(spec[-2]), 1.0) / max(float(spec[-1]), 1.0)
+    if kind == "pair" and len(spec) >= 7 and ("hld" in (spec[1], spec[3])):
+        return max(float(spec[-2]), 1.0) / max(float(spec[-1]), 1.0)
+    if kind == "multi" and len(spec) >= 5 and spec[1] == "hld":
+        return max(float(spec[-2]), 1.0) / max(float(spec[-1]), 1.0)
+    return 0.0
+
+
+def _replace_config_duration_token(token_id: int, max_beats: float,
+                                   max_duration_beats: float = MAX_DURATION_BEATS) -> int:
+    spec = ID_TO_CONFIG.get(token_id)
+    if spec is None or _config_duration_beats(spec) <= 0:
+        return token_id
+    n, d = snap_duration(int(spec[-2]), int(spec[-1]), max_beats, max_duration_beats)
+    new_spec = tuple(list(spec[:-2]) + [n, d])
+    return CONFIG_TO_ID.get(new_spec, RST)
+
+
 @dataclass
 class DecodeState:
     """Stateful validator for candidate next-token decoding."""
@@ -56,6 +79,8 @@ class DecodeState:
         self.pending_duration_start_beat: float | None = None
         self.sim_start_beat: float | None = None
         self.slide_start_beat: float | None = None
+        self._normal_mask_cache: dict[tuple[torch.device, int], torch.Tensor] = {}
+        self._config_duration_cache: dict[tuple[torch.device, int], torch.Tensor] = {}
 
     def remaining_beats(self) -> float:
         return max(0.0, self.total_beats - self.current_beat)
@@ -85,6 +110,9 @@ class DecodeState:
                 filtered.add(tok)
         return filtered
 
+    def can_start_sim(self) -> bool:
+        return self.grammar.mode is GrammarMode.NORMAL and self.max_sim >= 2
+
     def is_candidate_safe(self, tok: int) -> bool:
         if self.grammar.mode is not GrammarMode.NORMAL:
             return True
@@ -104,13 +132,77 @@ class DecodeState:
         return True
 
     def apply_logits_mask(self, logits: torch.Tensor) -> torch.Tensor:
-        allowed = self.allowed_tokens()
         masked = torch.full_like(logits, float("-inf"))
-        if not allowed:
+        vocab_size = int(logits.numel())
+
+        if self.grammar.mode is GrammarMode.NORMAL:
+            mask = self._normal_mask(logits.device, vocab_size).clone()
+
+            step = 4.0 / max(self.div_value, 1.0)
+            if self.current_beat + step > self.total_beats + 1e-6:
+                timeline_ids = [RST, SIM_BEG, SLD_BEG, *NOTE_TOKENS, *ID_TO_CONFIG.keys()]
+                timeline_ids = [t for t in timeline_ids if 0 <= int(t) < vocab_size]
+                if timeline_ids:
+                    mask[torch.tensor(timeline_ids, dtype=torch.long, device=logits.device)] = False
+
+            remaining = self.remaining_duration_beats()
+            if remaining < 1.0 / max(VALID_DUR_DENS):
+                risky_ids = [SLD_BEG, *HLD_TO_ID.values()]
+                risky_ids = [t for t in risky_ids if 0 <= int(t) < vocab_size]
+                if risky_ids:
+                    mask[torch.tensor(risky_ids, dtype=torch.long, device=logits.device)] = False
+
+            cfg_dur = self._config_duration_tensor(logits.device, vocab_size)
+            mask &= cfg_dur <= remaining + 1e-6
+
+            for div_tok, div_value in ID_TO_DIV.items():
+                if 0 <= div_tok < vocab_size:
+                    mask[div_tok] = self.remaining_beats() >= 4.0 / max(float(div_value), 1.0) - 1e-6
+
+            masked[mask] = logits[mask]
             return masked
-        idx = torch.tensor(sorted(allowed), dtype=torch.long, device=logits.device)
-        masked[idx] = logits[idx]
+
+        allowed = self.allowed_tokens()
+        if allowed:
+            idx = torch.tensor([t for t in sorted(allowed) if 0 <= t < vocab_size],
+                               dtype=torch.long, device=logits.device)
+            if idx.numel() > 0:
+                masked[idx] = logits[idx]
         return masked
+
+    def _normal_mask(self, device: torch.device, vocab_size: int) -> torch.Tensor:
+        key = (device, vocab_size)
+        cached = self._normal_mask_cache.get(key)
+        if cached is not None:
+            return cached
+
+        mask = torch.zeros(vocab_size, dtype=torch.bool, device=device)
+        ids = {RST, SLD_BEG} | set(NOTE_TOKENS) | set(ID_TO_CONFIG.keys()) | set(self.grammar.allowed_div_tokens)
+        if self.max_sim >= 2:
+            ids.add(SIM_BEG)
+        ids.discard(PAD)
+        ids.discard(BOS)
+        ids.discard(EOS)
+        valid = [int(t) for t in ids if 0 <= int(t) < vocab_size]
+        if valid:
+            mask[torch.tensor(valid, dtype=torch.long, device=device)] = True
+        self._normal_mask_cache[key] = mask
+        return mask
+
+    def _config_duration_tensor(self, device: torch.device, vocab_size: int) -> torch.Tensor:
+        key = (device, vocab_size)
+        cached = self._config_duration_cache.get(key)
+        if cached is not None:
+            return cached
+
+        dur = torch.zeros(vocab_size, dtype=torch.float32, device=device)
+        for token_id, spec in ID_TO_CONFIG.items():
+            if 0 <= token_id < vocab_size:
+                d = _config_duration_beats(spec)
+                if d > 0:
+                    dur[token_id] = float(d)
+        self._config_duration_cache[key] = dur
+        return dur
 
     def step(self, tok: int) -> None:
         mode_before = self.grammar.mode
@@ -177,6 +269,15 @@ def clamp_duration_tokens(tokens: list[int], total_beats: float,
     i = 0
     while i < len(result):
         tok = result[i]
+        if tok in ID_TO_CONFIG:
+            result[i] = _replace_config_duration_token(
+                tok,
+                state.remaining_duration_beats(),
+                state.max_duration_beats,
+            )
+            state.step(result[i])
+            i += 1
+            continue
         if tok == DUR and i + 2 < len(result):
             result[i + 1], result[i + 2] = snap_duration(
                 ID_TO_DUR_NUM.get(result[i + 1], result[i + 1]),
@@ -207,6 +308,13 @@ def duration_report(tokens: list[int], total_beats: float, start_offset_beats: f
     i = 0
     while i < len(tokens):
         tok = tokens[i]
+        if tok in ID_TO_CONFIG:
+            dur = _config_duration_beats(ID_TO_CONFIG[tok])
+            if dur > 0:
+                n_dur += 1
+                max_dur = max(max_dur, dur)
+                if state.current_beat + dur > total_beats + 1e-6:
+                    overrun += 1
         if tok == DUR and i + 2 < len(tokens):
             num = ID_TO_DUR_NUM.get(tokens[i + 1], tokens[i + 1])
             den = ID_TO_DUR_DEN.get(tokens[i + 2], tokens[i + 2])
