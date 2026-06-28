@@ -2,6 +2,8 @@
 
 基于 EnCodec 音频编码 + Transformer 的舞萌 (maimai) 谱面自动生成模型。
 
+![Logo](docs/logo.png)
+
 **KV-Cache 高速推理 | 密度引导采样 | 多 note 类型偏置控制 | Config Token 体系**
 
 ## 项目结构
