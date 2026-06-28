@@ -4,12 +4,23 @@
 
 MaiGenerator 是一个基于 Encoder-Decoder Transformer 的舞萌 (maimai) 谱面自动生成模型。输入音频 + 条件参数 (BPM/难度/等级/曲风)，自回归输出谱面 token 序列。
 
-```
-  Audio tokens ──→ AudioEncoder ──→ audio_feat [T_aud/8, 512]
-                                       │ Cross-Attention
-  Chart tokens ──→ ChartDecoder ───────┘
-  (autoregressive,  + BPM/Diff/Level/Genre conditioning
-   causal mask)     + time-aligned RoPE positions
+```mermaid
+flowchart LR
+    A["🎵 Audio tokens<br/>EnCodec 2-layer RVQ"] --> ENC["Audio Encoder<br/>4× Self-Attn + FFN<br/>Conv1d 8× downsample"]
+    ENC --> FEAT["audio_feat<br/>[T/8, 512]"]
+    
+    subgraph Cond["Conditions"]
+        BPMc["BPM"] & DIFFc["Difficulty"] & LVLc["Level"] & GENREc["Genre"]
+    end
+    
+    FEAT -->|"Cross-Attn K,V"| DEC["Chart Decoder<br/>8× (Causal Self-Attn + Cross-Attn + FFN)<br/>Layer 0-5: Shared | Layer 6-7: MoE×4"]
+    Cond -->|"embed sum"| DEC
+    DEC --> LOGITS["token logits"]
+    
+    LOGITS --> CONST["Constraint Decode<br/>grammar + beat + duration"]
+    CONST --> GUIDE["Sampling Guidance<br/>density / type-bias / break-penalty"]
+    GUIDE --> SAMP["sample_token<br/>T + top-K + top-P"]
+    SAMP -->|"next token"| DEC
 ```
 
 ---
@@ -25,8 +36,8 @@ MaiGenerator 是一个基于 Encoder-Decoder Transformer 的舞萌 (maimai) 谱�
 | `d_ff` | 2048 | FFN 中间维度 |
 | `dropout` | 0.1 | Dropout 比率 |
 | `audio_downsample` | 8 | 音频序列降采样因子 |
-| 总参数量 | ~85M | fp32 ≈ 340MB, bf16 ≈ 170MB |
-| 训练显存 | ~15-17GB | batch_size=8, bf16+AMP |
+| 总参数量 | 由训练脚本报告 | 取决于 enc/dec 层数 + vocab 大小 |
+| 训练显存 | ~15-17GB | batch_size=8, bf16+AMP+grad_ckpt |
 | 推理显存 | ~4-6GB | batch_size=1 |
 
 ---
@@ -35,15 +46,23 @@ MaiGenerator 是一个基于 Encoder-Decoder Transformer 的舞萌 (maimai) 谱�
 
 ### 1. 音频编码器 (Audio Encoder)
 
-```
-输入: audio_tokens [B, T_aud]           -- EnCodec 2层RVQ token, T_aud ≈ 14001×2 = 28002
-  ├─ audio_embed (2051→512)             -- EnCodec token embedding
-  ├─ audio_pos_embed (32768→512)        -- 绝对位置编码
-  ├─ Conv1d ds=8                        -- 8倍降采样: 28002→3500
-  ├─ Dropout(0.1)
-  ├─ 4× EncoderBlock                    -- Pre-LN, Self-Attn + FFN
-  │    └─ RoPE (标准位置)               -- 双向注意力 (无 causal mask)
-  └─ LayerNorm → [B, T_aud/8, 512]
+```mermaid
+flowchart TD
+    IN["audio_tokens [B, T_aud]"] --> EMB["audio_embed (2051→512)"]
+    EMB --> POS["+ audio_pos_embed (32768→512)"]
+    POS --> CONV["Conv1d 8× downsample + GELU"]
+    CONV --> DO["Dropout(0.1)"]
+    DO --> EB1["4× EncoderBlock"]
+    EB1 --> LN["LayerNorm"]
+    LN --> OUT["audio_feat [B, T_aud/8, 512]"]
+    
+    subgraph EB["EncoderBlock (×4)"]
+        direction LR
+        A1["Pre-LN"] --> A2["Self-Attn + RoPE<br/>(bidirectional)"]
+        A2 --> A3["+ Residual"]
+        A3 --> A4["Pre-LN → FFN<br/>Linear→GELU→Linear"]
+        A4 --> A5["+ Residual"]
+    end
 ```
 
 - **降采样**: Conv1d(kernel=8, stride=8) + GELU，大幅降低交叉注意力的计算量
@@ -64,57 +83,72 @@ MaiGenerator 是一个基于 Encoder-Decoder Transformer 的舞萌 (maimai) 谱�
 
 ### 3. 谱面解码器 (Chart Decoder)
 
-```
-输入: chart_tokens [B, T_chart]
-  ├─ chart_embed (vocab→512)            -- 主 token embedding
-  ├─ chart_type_embed (7→512)           -- 结构类型 embedding (REST/TAP/HOLD/SLIDE/BREAK/TOUCH/CONTROL)
-  ├─ chart_pos_embed (9→512)           -- 按键位置 embedding (0-7 + none)
-  ├─ + 条件 embedding
-  │
-  ├─ 8× DecoderBlock                    -- Pre-LN, Causal Self-Attn + Cross-Attn + FFN
-  │    ├─ Causal Self-Attn + RoPE       -- 时间对齐位置 (chart positions)
-  │    ├─ Cross-Attn (→ audio_feat)     -- 可选的 OnsetFiLM 调制
-  │    └─ FFN: Layer 0-5 共享 / Layer 6-7 MoE
-  │
-  └─ LayerNorm → [B, T_chart, 512]
+```mermaid
+flowchart TD
+    IN2["chart_tokens [B, T_chart]"] --> E1["chart_embed (vocab→512)"]
+    E1 --> E2["+ chart_type_embed (7→512)"]
+    E2 --> E3["+ chart_pos_embed (9→512)"]
+    E3 --> E4["+ condition sum"]
+    E4 --> DB["8× DecoderBlock"]
+    DB --> LN2["LayerNorm"]
+    LN2 --> OUT2["[B, T_chart, 512]"]
+    
+    subgraph DB2["DecoderBlock (×8)"]
+        direction LR
+        B1["Pre-LN"] --> B2["Causal Self-Attn + RoPE<br/>(audio-frame positions)"]
+        B2 --> B3["+ Residual"]
+        B3 --> B4["Pre-LN → Cross-Attn<br/>(→ audio_feat)"]
+        B4 --> B5["+ Residual"]
+        B5 --> B6["Pre-LN → FFN<br/>Layer 0-5: Shared<br/>Layer 6-7: MoE×4"]
+        B6 --> B7["+ Residual"]
+    end
 ```
 
 #### DecoderBlock 内部流程
 
-```
-x_norm = LayerNorm(x)
-Q,K,V = proj(x_norm)
-Q,K = RoPE(Q,K, chart_positions)        -- 时间对齐旋转位置编码
-attn = SDPA(Q,K,V, causal=True)         -- FlashAttention
-x = x + out_proj(attn)
-
-x_norm = LayerNorm(x)
-Qc = cross_q(x_norm)
-Kc,Vc = cross_k/v(enc_out)              -- 可选 onset_film(enc_out)
-attn_c = SDPA(Qc,Kc,Vc)
-x = x + cross_out(attn_c)
-
-x_norm = LayerNorm(x)
-if is_moe:
-    x = x + MoEFFN(x_norm, diff_emb)    -- 难度条件 MoE
-else:
-    x = x + FFN(x_norm)                 -- 共享 FFN
+```mermaid
+flowchart TD
+    X["x [B,T,512]"] --> N1["LayerNorm"]
+    N1 --> QKV["Q,K,V = proj(x_norm)"]
+    QKV --> ROPE["Q,K = RoPE(Q,K, chart_positions)"]
+    ROPE --> SDPA1["SDPA(Q,K,V, causal=True)"]
+    SDPA1 --> ADD1["x + out_proj(attn)"]
+    
+    ADD1 --> N2["LayerNorm"]
+    N2 --> QC["Qc = cross_q(x_norm)"]
+    QC --> KCVC["Kc,Vc = cross_k/v(enc_out)"]
+    KCVC --> SDPA2["SDPA(Qc,Kc,Vc)"]
+    SDPA2 --> ADD2["x + cross_out(attn_c)"]
+    
+    ADD2 --> N3["LayerNorm"]
+    N3 --> MOE{"is_moe?"}
+    MOE -->|"Yes (L6-7)"| ME["MoEFFN(x_norm, diff_emb)<br/>4 experts × difficulty routing"]
+    MOE -->|"No (L0-5)"| FF["FFN(x_norm)<br/>Linear→GELU→Linear"]
+    ME --> ADD3["x + ffn_out"]
+    FF --> ADD3
 ```
 
 ### 4. MoE FFN (混合专家)
 
 仅在 decoder 最后 2 层 (layer 6-7) 使用 MoE：
 
-```
-MoEFFN:
-  输入: x [B,T,512], diff_emb [B,512]
-  router = Linear(512→4)               -- 4 专家
-  weights = softmax(router(diff_emb))  -- 仅依赖难度，不依赖 token 内容
-  out = Σ weights[i] × Expert_i(x)
+```mermaid
+flowchart LR
+    subgraph MoE["MoEFFN"]
+        X2["x [B,T,512]"] --> R["router: Linear(512→4)"]
+        D["diff_emb [B,512]"] --> R
+        R --> W["weights = softmax(router(diff_emb))"]
+        W --> SUM["out = Σ weights[i] × Expert_i(x)"]
+        E1["Expert 0"] & E2["Expert 1"] & E3["Expert 2"] & E4["Expert 3"] --> SUM
+        X2 --> E1 & E2 & E3 & E4
+    end
+    
+    subgraph Expert["Each Expert"]
+        L1["Linear(512→2048)"] --> G["GELU"] --> D1["Dropout"] --> L2["Linear(2048→512)"] --> D2["Dropout"]
+    end
 ```
 
-- 4 个专家，每个专家 = `Linear(512→2048)→GELU→Dropout→Linear(2048→512)→Dropout`
-- 路由仅依赖难度嵌入→同一首歌所有 token 共享权重
+- 4 个专家，路由仅依赖难度嵌入 → 同一首歌所有 token 共享权重
 - 前 6 层共享 FFN 捕获跨难度通用模式
 
 ### 5. 输出头 (Output Heads)
@@ -146,6 +180,37 @@ def compute_chart_positions(chart_tokens, bpm, downsample=8):
 ```
 
 效果: decoder 的自注意力和交叉注意力都在"音频时间轴"上对齐，模型自然学会音符和音乐节奏的对应关系。
+
+---
+
+## KV-Cache 推理加速
+
+推理时使用 KV-Cache 将自回归复杂度从 O(n²) 降至 O(n)：
+
+```mermaid
+flowchart TD
+    subgraph Prefill["预填充 (Prefill)"]
+        BOS["BOS token → Decoder"]
+        BOS --> CKV["缓存 K,V (position=0)"]
+        BOS --> XKV["预计算 Cross-Attn K,V<br/>(encoder 输出固定)"]
+    end
+    
+    subgraph Loop["自回归循环 (每步 O(1))"]
+        LOGIT["取 last position logits"]
+        LOGIT --> CONST2["约束 + 引导 + 采样"]
+        CONST2 --> NEW["新 token"]
+        NEW --> EMB2["embed + cond"]
+        EMB2 --> DEC2["Decoder: Q(1 token) × K,V(cached)"]
+        DEC2 --> APPEND["追加新 K,V 到缓存"]
+        APPEND --> LOGIT
+    end
+    
+    Prefill --> Loop
+```
+
+- **Self-Attn**: 每步只计算 1 个新 token 的 Q/K/V，K/V 追加到预分配缓存
+- **Cross-Attn**: encoder 输出固定，K/V 仅计算一次
+- **内存**: 预分配 `[1, heads, max_tokens, head_dim]` 的 K/V 缓存
 
 ---
 

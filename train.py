@@ -53,8 +53,8 @@ DEFAULT_CONFIG = {
     # MoE: last 2 decoder layers use difficulty-conditioned MoE (4 experts)
     "use_moe": True, "n_experts": 4,
     "moe_layers": [6, 7],
-    # Training (bs=8, accum=1 → ~15-17GB, fits 23GB 4090)
-    "batch_size": 8, "grad_accum_steps": 1,
+    # Training (bs=1, accum=12 → ~15-17GB, fits 23GB 4090)
+    "batch_size": 1, "grad_accum_steps": 12,
     "dynamic_batching": True,
     "max_batch_tokens": 5200,
     "max_batch_size": 4,

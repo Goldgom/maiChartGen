@@ -62,53 +62,51 @@ python inference.py --checkpoint checkpoints/best.pt --song-id 10 --output resul
 
 ### 架构
 
-```
-DecodeState (constrained_decode.py)
-├── ChartGrammarState (grammar.py)     -- 硬语法约束
-│   ├── GrammarMode.NORMAL             -- 正常模式
-│   ├── GrammarMode.SIM_COUNT          -- 等待同时押计数
-│   ├── GrammarMode.SIM_BODY           -- 同时押体内
-│   ├── GrammarMode.NEED_DUR           -- 等待 DUR token
-│   ├── GrammarMode.DUR_NUM            -- 等待时长分子
-│   ├── GrammarMode.DUR_DEN            -- 等待时长分母
-│   └── GrammarMode.SLIDE_BODY         -- Slide 路径体内
-│
-└── 节拍/时长约束
-    ├── current_beat                   -- 当前节拍位置
-    ├── total_beats                    -- 歌曲总拍数
-    ├── div_value                      -- 当前拍号
-    ├── pending_duration_start_beat    -- 待定 HOLD/SLIDE 起始 beat
-    └── min_division                   -- 最细拍号限制
+```mermaid
+flowchart TD
+    DS["DecodeState (constrained_decode.py)"]
+    
+    subgraph Grammar["ChartGrammarState (grammar.py)"]
+        N["NORMAL"]
+        SC["SIM_COUNT"]
+        SB["SIM_BODY"]
+        ND["NEED_DUR"]
+        DN["DUR_NUM"]
+        DD["DUR_DEN"]
+        SLB["SLIDE_BODY"]
+    end
+    
+    subgraph Beat["节拍/时长约束"]
+        CB2["current_beat"]
+        TB["total_beats"]
+        DV["div_value"]
+        PD["pending_duration_start_beat"]
+        MD["min_division"]
+    end
+    
+    DS --> Grammar
+    DS --> Beat
 ```
 
 ### 语法模式状态机
 
-```
-                    ┌──────────┐
-        ┌──────────→│  NORMAL  │←──────────┐
-        │           └────┬─────┘           │
-        │   SIM_BEG      │     HLD/SLD     │
-        │           ┌────▼─────┐           │
-        │           │ SIM_COUNT│           │
-        │           └────┬─────┘           │
-        │   count=2      │                 │
-        │           ┌────▼─────┐           │
-        │           │ SIM_BODY │           │
-        │           └────┬─────┘           │
-        │   SIM_END      │                 │
-        │   (no hold)    │  (has hold)     │
-        │           ┌────▼─────┐           │
-        │           │ NEED_DUR │←──────────┤
-        │           └────┬─────┘           │
-        │           ┌────▼─────┐           │
-        │           │ DUR_NUM  │           │
-        │           └────┬─────┘           │
-        │           ┌────▼─────┐           │
-        └───────────│ DUR_DEN  │───────────┘
-                    └──────────┘
-
-SLIDE 路径:
-  NORMAL →(SLD_BEG)→ SLIDE_BODY →(SLD_END)→ NEED_DUR → ... → NORMAL
+```mermaid
+stateDiagram-v2
+    [*] --> NORMAL
+    
+    NORMAL --> SIM_COUNT: SIM_BEG
+    NORMAL --> SLIDE_BODY: SLD_BEG
+    NORMAL --> NEED_DUR: HLD token
+    
+    SIM_COUNT --> SIM_BODY: count=2
+    SIM_BODY --> NORMAL: SIM_END (no hold)
+    SIM_BODY --> NEED_DUR: SIM_END (has hold)
+    
+    NEED_DUR --> DUR_NUM: DUR token
+    DUR_NUM --> DUR_DEN
+    DUR_DEN --> NORMAL
+    
+    SLIDE_BODY --> NEED_DUR: SLD_END
 ```
 
 ### 节拍推进规则
@@ -145,17 +143,74 @@ def allowed_tokens(state):
 
 ### 采样策略
 
+采样支持多种引导机制，在约束 decode 的 allowed token 集合内进一步调控：
+
 ```python
-def sample_token(logits, temperature=0.8, top_k=50, top_p=0.95):
-    logits = logits / temperature
-    logits[logits < top_k_min] = -inf     # Top-K
-    cumsum(softmax) > top_p → -inf        # Top-P (nucleus)
-    return multinomial(softmax(logits))
+# 1. 基础采样
+logits = logits / temperature
+logits = top_k_filter(logits, top_k)
+logits = top_p_filter(logits, top_p)
+
+# 2. 重复惩罚
+if rep_penalty > 1.0:
+    for tok in recent_tokens:
+        logits[tok] /= rep_penalty
+
+# 3. 空拍连续惩罚
+if last N tokens are all RST:
+    logits[RST] -= rest_streak_penalty
+
+# 4. 密度引导
+deficit = expected_notes - generated_notes
+if deficit > 0:
+    logits[note_ids] += density_bias * deficit
+    logits[RST] -= density_bias * deficit
+
+# 5. 类型偏置
+logits += type_bias_vector  # tap/hold/slide/break/touch/rest/sim
+
+# 6. BREAK 比例控制
+if break_ratio > max_break_ratio:
+    logits[break_ids] -= break_penalty * (1 + 8×excess)
+
+# 7. Config 密度偏置
+logits[multi_note_configs] += config_density_bias × extra_notes
+
+return multinomial(softmax(logits))
 ```
 
 ---
 
-## 三、终止条件
+## 三、KV-Cache 增量推理
+
+推理使用 KV-Cache 避免重复计算：
+
+```mermaid
+sequenceDiagram
+    participant Enc as Audio Encoder
+    participant Dec as Chart Decoder
+    participant Cache as KV-Cache
+    
+    Note over Enc: 一次编码
+    Enc->>Dec: audio_feat (cross-attn K,V 预计算)
+    
+    Note over Dec: Prefill
+    Dec->>Cache: BOS → 缓存 K,V(pos=0)
+    
+    loop 自回归生成
+        Dec->>Dec: 仅处理 1 个新 token
+        Dec->>Cache: 追加 K,V
+        Cache->>Dec: 完整 K,V 序列
+        Dec->>Dec: output_head → logits
+        Note over Dec: 约束 + 引导 + 采样
+    end
+```
+
+复杂度: O(n²) → O(n)，显存需求固定，不随生成长度增长。
+
+---
+
+## 四、终止条件
 
 模型**永不生成 EOS** (logits[EOS] = -inf)，由引擎决定何时结束：
 
@@ -171,7 +226,7 @@ if decode_state.current_beat >= total_beats:
 
 ---
 
-## 四、后处理
+## 五、后处理
 
 ### sanitize_sim_tokens
 
@@ -195,7 +250,9 @@ simultaneous_report() → {groups, max_count, over_limit, first_bad}
 
 ---
 
-## 五、命令行参数
+## 六、命令行参数
+
+### 基础参数
 
 | 参数 | 默认值 | 说明 |
 |------|--------|------|
@@ -203,22 +260,55 @@ simultaneous_report() → {groups, max_count, over_limit, first_bad}
 | `--audio` | - | 音频文件路径 |
 | `--song-id` | - | 按 ID 查找 datasets/{id}/track.mp3 |
 | `--bpm` | auto | BPM (song-id 模式自动检测) |
-| `--diff` | MASTER | BASIC/ADVANCED/EXPERT/MASTER/REMASTER |
+| `--diff` | MASTER | BASIC/ADVANCED/EXPERT/MASTER/ReMASTER |
 | `--level` | 12.0 | 目标等级值 |
 | `--genre` | 0 | 曲风索引 |
-| `--max-tokens` | 4096 | 最大生成 token 数 |
+| `--output` | - | 输出 maidata.txt 路径 |
+
+### 采样控制
+
+| 参数 | 默认值 | 说明 |
+|------|--------|------|
 | `--temperature` | 0.8 | 采样温度 |
 | `--top-k` | 50 | Top-K 过滤 |
 | `--top-p` | 0.95 | Nucleus 过滤 |
-| `--min-division` | 4 | 最细拍号 (屏蔽 div_1/div_2) |
+| `--rep-penalty` | 1.0 | 重复惩罚 |
+| `--rest-streak-penalty` | 0.0 | 连续空拍惩罚 |
+| `--rest-streak-threshold` | 4 | 空拍惩罚触发阈值 |
+| `--sim-penalty` | 1.0 | SIM_BEG 惩罚 |
+
+### 采样引导
+
+| 参数 | 默认值 | 说明 |
+|------|--------|------|
+| `--density-bias` | 0.0 | 密度引导强度 |
+| `--target-notes` | auto | 目标 note 数 |
+| `--config-density-bias` | 0.0 | 多 note config 偏好 |
+| `--tap-bias` / `--hold-bias` / `--slide-bias` | 0.0 | 各类型偏置 |
+| `--break-bias` / `--touch-bias` / `--rest-bias` | 0.0 | 各类型偏置 |
+| `--break-penalty` | 1.5 | BREAK 比例惩罚 |
+| `--max-break-ratio` | 0.08 | BREAK 比例上限 |
+
+### 约束参数
+
+| 参数 | 默认值 | 说明 |
+|------|--------|------|
+| `--max-tokens` | 4096 | 最大 token 数 |
+| `--min-division` | 4 | 最细拍号 |
 | `--max-duration-beats` | 4.0 | 最大 HOLD/SLIDE 时长 |
 | `--max-sim` | 2 | 最大同时押数 |
-| `--sim-penalty` | 1.0 | SIM_BEG logit 惩罚 |
-| `--output` | - | 输出 maidata.txt 路径 |
+
+### 性能参数
+
+| 参数 | 默认值 | 说明 |
+|------|--------|------|
+| `--device` | cuda | 推理设备 |
+| `--precision` | float32 | float16/bfloat16 精度 |
+| `--compile` | False | torch.compile 加速 |
 
 ---
 
-## 六、输出格式
+## 七、输出格式
 
 生成的 `maidata.txt` 格式：
 

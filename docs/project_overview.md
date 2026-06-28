@@ -82,12 +82,18 @@ python inference.py --checkpoint checkpoints/best.pt --song-id 10
 # 指定难度
 python inference.py --checkpoint checkpoints/best.pt --song-id 10 --diff MASTER --level 12.4
 
-# 输出到文件
-python inference.py --checkpoint checkpoints/best.pt --song-id 10 --output result.txt
+# 高质量 MASTER 谱面 (推荐参数)
+python inference.py --checkpoint checkpoints/best.pt --audio track.mp3 \
+    --bpm 270 --diff MASTER --level 13.5 \
+    --temperature 1.0 --top-k 500 --top-p 0.95 \
+    --density-bias 1.0 --target-notes 650 \
+    --config-density-bias 0.4 --hold-bias 0.2 --slide-bias 0.8 \
+    --break-penalty 2.5 --max-break-ratio 0.06 \
+    --output maidata.txt
 
-# 自定义采样
+# 高性能推理
 python inference.py --checkpoint checkpoints/best.pt --song-id 10 \
-    --temperature 1.0 --top-k 100 --max-sim 2
+    --precision float16 --compile
 ```
 
 ## 核心设计理念
@@ -96,7 +102,16 @@ python inference.py --checkpoint checkpoints/best.pt --song-id 10 \
 Chart token 的 RoPE 位置使用对应音频帧索引，确保解码器在"音频时间轴"上工作，自然对齐音乐节奏。
 
 ### 2. 事件驱动 Tokenization
-HOLD/SLIDE 声明一次 + duration，无延续 token。这大幅减少了序列长度和 attention 复杂度。
+HOLD/SLIDE 声明一次 + duration（或使用 Config Token 单 token 表示），无延续 token，大幅减少序列长度。
+
+### 3. KV-Cache 增量推理
+Self-Attn K/V 累积缓存 + Cross-Attn K/V 预计算，推理从 O(n²) 降至 O(n)。支持 float16/bf16 精度和 torch.compile。
+
+### 4. 采样引导系统
+密度引导确保 note 数量达标，类型偏置控制 TAP/HOLD/SLIDE/BREAK 比例，BREAK 惩罚防止绝赞泛滥。
+
+### 5. 混合专家 (MoE) Decoder
+前 6 层共享 FFN 捕获跨难度通用模式，后 2 层 MoE（4 专家）按难度嵌入路由，适配不同难度风格。
 
 ### 3. 约束解码
 推理时通过语法状态机 + 节拍/时长约束，确保输出 token 序列始终可解析为合法谱面。

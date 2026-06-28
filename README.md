@@ -29,45 +29,80 @@ maiGenerator/
 
 ## 模型架构
 
-```
-                    ┌──────────────────────────────┐
-  音频 Token         │  Audio Encoder               │
-  (EnCodec, 2051)    │  4× TransformerEncoder       │
-  75Hz               │  Self-Attn (Flash) + FFN     │────── audio_feat
-                     │  Conv1d 8x downsample        │      [T/8, 512]
-                     └──────────────────────────────┘
-                                                           │
-  ┌──────────────────────┐                                │ Cross-
-  │  BPM / Difficulty     │                                │ Attn
-  │  Level / Genre        │──→ Condition Embeddings ──────┤
-  └──────────────────────┘                                │
-                                                           │
-                     ┌──────────────────────────────┐     │
-  谱面 Token          │  Chart Decoder               │◄────┘
-  (vocab dynamic)     │  8× TransformerDecoder       │
-  逐 token 自回归      │  ┌─────────────────────────┐│
-  KV-Cache 加速       │  │ Layer 0-5: 共享 FFN      ││──→ logits + 6 aux heads
-                      │  │ Layer 6-7: MoE FFN        ││    (presence/type/position/
-                      │  │   4 experts × 难度路由    ││     division/sim/duration)
-                      │  └─────────────────────────┘│
-                      │  Causal Self-Attn (RoPE)     │
-                      │  + Cross-Attn + OnsetFiLM    │
-                      │  + KV-Cache (O(n) 增量推理)  │
-                      └──────────────────────────────┘
+```mermaid
+flowchart TB
+    subgraph Inputs
+        AUD["🎵 Audio<br/>EnCodec 2-layer RVQ<br/>24kHz → 75Hz<br/>vocab=2051"]
+        BPM["BPM"]
+        DIFF["Difficulty<br/>0=BASIC…4=ReMASTER"]
+        LVL["Level<br/>e.g. 13.5"]
+        GENRE["Genre"]
+    end
 
-默认配置: d_model=512, heads=8, d_ff=2048, enc_layers=4, dec_layers=8
-训练: bfloat16 + AMP + gradient checkpointing + dynamic batching
-参数量由训练脚本运行时报告，取决于 encoder/decoder 层数和 vocab 大小。
+    subgraph AudioEncoder["Audio Encoder (4×)"]
+        AE["Embedding + PosEmbed<br/>Conv1d 8× downsample"]
+        AEB["4× EncoderBlock<br/>Self-Attn (Flash) + FFN<br/>RoPE (time positions)"]
+        AEN["LayerNorm"]
+        AE --> AEB --> AEN
+    end
+
+    subgraph Conditions
+        direction LR
+        CB["BPM → SiLU MLP"]
+        CD["Diff Embedding"]
+        CL["Level → SiLU MLP"]
+        CG["Genre Embedding"]
+    end
+
+    subgraph ChartDecoder["Chart Decoder (8×) | KV-Cache"]
+        CEMB["chart_embed + type_embed + pos_embed<br/>+ condition sum"]
+        D0["Layer 0-5: Shared FFN<br/>Causal Self-Attn + Cross-Attn<br/>RoPE (audio-frame positions)<br/>+ OnsetFiLM modulation"]
+        D1["Layer 6-7: MoE FFN (4 experts)<br/>Difficulty-conditioned routing"]
+        DN["LayerNorm"]
+        CEMB --> D0 --> D1 --> DN
+    end
+
+    subgraph Heads
+        MAIN["output_head → token logits"]
+        AUX["6 aux heads:<br/>presence / type / position<br/>division / sim / duration"]
+    end
+
+    subgraph Sampling
+        CONST["Constraint Decode<br/>grammar + beat + duration"]
+        GUIDE["Sampling Guidance<br/>density-bias + type-bias<br/>break-penalty + rep-penalty"]
+        SAMP["sample_token<br/>temperature + top-k + top-p"]
+    end
+
+    AUD --> AE
+    BPM --> CB
+    DIFF --> CD
+    LVL --> CL
+    GENRE --> CG
+    CB & CD & CL & CG -->|"sum"| CEMB
+    AEN -->|"cross-attn K,V"| D0
+    AEN -->|"cross-attn K,V"| D1
+    CD -->|"router"| D1
+    DN --> MAIN
+    DN --> AUX
+    MAIN --> CONST --> GUIDE --> SAMP
+    SAMP -->|"next token (autoregressive)"| CEMB
 ```
+
+**默认配置:** `d_model=512`, `heads=8`, `d_ff=2048`, `enc_layers=4`, `dec_layers=8`
+
+**训练:** `bfloat16` + AMP + gradient checkpointing + dynamic batching (~15-17GB VRAM)
+
+**推理:** KV-Cache 增量解码 (O(n))，支持 `float16`/`bfloat16` 精度 + `torch.compile`
 
 **关键设计:**
 
 - **时间对齐 RoPE**: 谱面位置编码 = BPM 转换的音频帧索引，Self/Cross-Attention 自然聚焦当前音乐时刻
 - **混合 Decoder**: 前 6 层共享 FFN 捕获通用模式，后 2 层 MoE（4 专家）按难度嵌入路由
 - **OnsetFiLM**: Cross-Attention 的 K/V 注入节拍强度调制
-- **KV-Cache**: Self-Attn K/V 累积缓存 + Cross-Attn K/V 预计算，推理从 O(n²) 降至 O(n)，支持 float16/bf16 精度
-- **Config Token**: 单 token 编码完整 note（类型 + 位置 + 时长），支持 pair/slide/touch_multi 组合，训练时从数据自动构建
-- **6 个 Aux Head**: presence / type / position / division / sim / duration，训练时提供结构化辅助监督
+- **KV-Cache**: Self-Attn K/V 累积缓存 + Cross-Attn K/V 预计算，推理从 O(n²) 降至 O(n)
+- **Config Token**: 单 token 编码完整 note（类型 + 位置 + 时长），支持 pair/slide/touch_multi 组合
+- **6 Aux Heads**: 训练时提供结构化辅助监督（presence/type/position/division/sim/duration）
+- **采样引导**: 密度引导 + note 类型偏置 + BREAK 比例控制，精细调控谱面风格
 
 ## 快速开始
 
@@ -261,7 +296,10 @@ python inference.py \
 
 ### Config Token (256+)
 
-每个 Config Token 编码一个完整时间槽的所有 note，训练时从数据自动构建并存入 checkpoint。
+每个 Config Token 编码一个完整时间槽的所有 note。词表分两阶段构建：
+
+1. **组合枚举**（模块导入时）：遍历所有可能的 tap/brk/hld/sld/pair 组合并预注册
+2. **数据学习**（训练时）：扫描训练集谱面，注册未覆盖的 multi/touch_multi 等模式
 
 | 格式 | 示例 | 说明 |
 |------|------|------|
@@ -271,9 +309,9 @@ python inference.py \
 | `("sld", a, b, num, den)` | `cfg_sld_1_5_2_1` | 2 点 SLIDE |
 | `("sld", a, b, c, num, den)` | `cfg_sld_2_4_6_4_1` | 3 点 SLIDE |
 | `("tch", region)` | `cfg_tch_E5` | 单 Touch |
-| `("pair", t1, p1, t2, p2, [num, den])` | `cfg_pair_hld_1_hld_5_4_16` | 双押（含时长当有 HLD 时） |
+| `("pair", t1, p1, t2, p2, [dur])` | `cfg_pair_hld_1_hld_5_4_16` | 双押（有 HLD 时含时长） |
 
-**优势**: 单 token = 完整 note 规格，无需 DUR 后续 token，生成更稳定。推理时从 checkpoint 的 `config_vocab` 自动加载。
+**优势**: 单 token = 完整 note 规格，无需 DUR 后续 token，生成更稳定。编码时优先匹配 Config token，无法匹配时回退到逐 token 编码。训练和推理共享同一套 config vocab（通过 checkpoint 传递）。
 
 ### 音频 Token
 

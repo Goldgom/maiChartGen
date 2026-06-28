@@ -6,7 +6,7 @@ MaiGenerator 使用两套独立的分词器：
 
 | 分词器 | 文件 | 类型 | 词表大小 |
 |--------|------|------|----------|
-| MaiChartTokenizer | `tokenizer.py` | 规则驱动，双向无损 | ~300+ (动态) |
+| MaiChartTokenizer | `tokenizer.py` | 规则基础 + 配置学习，双向无损 | ~300+ (动态) |
 | MaiTrackTokenizer | `Tokenizer/MaiTrackTokenizer.py` | EnCodec 预训练 | 2051 |
 
 ---
@@ -15,10 +15,10 @@ MaiGenerator 使用两套独立的分词器：
 
 ### 设计原则
 
-- **规则驱动**: 完全确定性，编码-解码无损往返
-- **紧凑**: 每个音符事件 → 1~5 个 token
-- **可扩展**: 支持动态 config vocab 学习新谱面模式
-- **事件驱动**: hold/slide 声明一次 + DUR，无延续 token
+- **两层词表**: 基础 token (0-255) 规则固定 + Config token (256+) 组合枚举 + 数据学习
+- **无损往返**: 编码-解码完全可逆，`decode(encode(chart)) == chart`
+- **紧凑**: 单个 Config token 可编码完整时间槽的所有音符
+- **事件驱动**: hold/slide 可用传统 DUR 序列，也可用 Config token 单 token 表示
 
 ### 词表布局
 
@@ -35,10 +35,14 @@ MaiGenerator 使用两套独立的分词器：
   51:    [SLD_END] — slide 结束
   52:    [SIM_BEG] — 同时押开始
   53:    [SIM_END] — 同时押结束
-  54-95: TOUCH 按键 (A1-A8, B1-B8, C1-C8, D1-D8, E1-E8, C)
-  96-119: Duration 参数 (分子/分母离散值)
-  120-219: 保留
-  220-231: 元数据/辅助 token (兼容)
+  54-93: TOUCH 按键 (A1-A8, B1-B8, C1-C8, D1-D8, E1-E8)
+  94:    TOUCH 中央 [C]
+  95:    [SIM_COUNT_2] — 同时押计数
+  96-103: Duration 分子 (1,2,3,4,6,8,12,16)
+  104-115: Duration 分母 (1,2,3,4,6,8,12,16,24,32,48,64)
+  116-219: 保留
+  220-231: 元数据/辅助 token (META_*, SLD_MID, HLD_ON, SLD_ON)
+  232-255: 保留
   256+:   Config Vocab (整拍配置，动态扩展)
 ```
 
@@ -74,16 +78,36 @@ E                            → [EOS]
 
 ### Config Vocab (整拍配置)
 
-为提高 token 效率，常见音符组合被编码为单一 config token (id ≥ 256):
+Config token (id ≥ 256) 将整个时间槽的所有音符编码为单一 token。词表分两阶段构建：
 
-```
-单键:  tap_1 ~ tap_8, brk_1 ~ brk_8, hld_p + duration
-触控:  A~E 各位置
-双押:  (type1, pos1, type2, pos2) 组合
-Slide: (sld, start, end, dur_num, dur_den)
+**阶段 1 — 组合枚举** (`_build_config_vocab`, 模块导入时)
+
+遍历所有可能的音符组合，预先注册：
+
+| 模式 | 枚举范围 | 示例 |
+|------|----------|------|
+| 单键 TAP | 8 个位置 | `cfg_tap_4` |
+| 单键 BREAK | 8 个位置 | `cfg_brk_1` |
+| 单键 HOLD | 8 位置 × 所有合法 duration | `cfg_hld_3_4_16` |
+| 单键 Touch | 41 个触控区域 | `cfg_tch_E5` |
+| 双押 (pair) | C(8,2) × 3² 类型组合 (+ duration) | `cfg_pair_hld_1_hld_5_4_16` |
+| Slide 2 点 | 8×7 始终点 × 所有 duration | `cfg_sld_1_5_2_1` |
+| Slide 3 点 | 8×7×6 路径 × 所有 duration | `cfg_sld_2_4_6_4_1` |
+
+**阶段 2 — 数据学习** (`learn_config_vocab_from_charts`, 训练时)
+
+扫描训练集中所有谱面，注册阶段 1 未覆盖的模式（如 3+ 键同时押 `multi`、多点触控 `touch_multi` 等）。
+
+```python
+def learn_config_vocab_from_charts(charts):
+    for chart in charts:
+        for note in chart.notes:
+            learn_config_from_note(note)  # 注册未见过的 note 组合
 ```
 
-训练时，`learn_config_vocab_from_charts()` 扫描所有真实谱面，收集出现的模式并注册为 config token。推理时必须加载相同的 config vocab。
+训练时 config vocab 存入 `config_vocab_v{TOKENIZER_VERSION}_{tag}.json`，推理时从 checkpoint 自动加载。
+
+**编码逻辑**: 谱面编码时，优先尝试将整个时间槽匹配为一个 Config token；无法匹配时回退到传统逐 token 编码 (SIM_BEG + notes + SIM_END + DUR 等)。
 
 ### Duration 编码
 
