@@ -274,7 +274,6 @@ def generate_chart(
     model.eval()
     device = next(model.parameters()).device
     param_dtype = next(model.parameters()).dtype
-<<<<<<< HEAD
 
     if audio_tokens.dim() == 1:
         audio_tokens = audio_tokens.unsqueeze(0)
@@ -302,96 +301,11 @@ def generate_chart(
         aud = blk(aud, positions=aud_pos)
     aud = model.enc_norm(aud)
 
-=======
-
-    if audio_tokens.dim() == 1:
-        audio_tokens = audio_tokens.unsqueeze(0)
-    audio_tokens = audio_tokens.to(device)
-
-    # ── Encode audio (once) ──
-    max_len = model.audio_pos_embed.num_embeddings  # 32768
-    if audio_tokens.shape[1] > max_len:
-        audio_tokens = audio_tokens[:, :max_len]
-    T_aud = audio_tokens.shape[1]
-    aud = model.audio_embed(audio_tokens)
-    aud = aud + model.audio_pos_embed(
-        torch.arange(T_aud, device=device).unsqueeze(0))
-
-    # Downsample audio (same as training forward)
-    if model.audio_downsample > 1:
-        aud = aud.transpose(1, 2)
-        aud = model.audio_down(aud)
-        aud = aud.transpose(1, 2)
-        T_aud = aud.shape[1]
-
-    aud = model.dropout(aud)
-    aud_pos = torch.arange(T_aud, device=device, dtype=torch.float32)
-    for blk in model.audio_encoder:
-        aud = blk(aud, positions=aud_pos)
-    aud = model.enc_norm(aud)
-
->>>>>>> 9d7965c (6)
     # ── Conditions ──
     bpm_t = torch.tensor([[bpm]], device=device, dtype=param_dtype)
     diff_t = torch.tensor([[difficulty]], device=device)
     level_t = torch.tensor([[level_value]], device=device, dtype=param_dtype)
     genre_t = torch.tensor([[genre]], device=device)
-<<<<<<< HEAD
-
-    cond = (model.bpm_proj(bpm_t).unsqueeze(1) +
-            model.diff_embed(diff_t.squeeze(-1)).unsqueeze(1) +
-            model.level_proj(level_t).unsqueeze(1) +
-            model.genre_embed(genre_t.squeeze(-1)).unsqueeze(1))
-
-    diff_vec = model.diff_embed(diff_t.squeeze(-1))  # [1, d_model]
-
-    # Total beats
-    audio_duration_sec = audio_tokens.shape[1] / 2 / AUDIO_FRAME_RATE
-    total_beats = audio_duration_sec * bpm / 60.0
-    start_offset_beats = 2.0 * max(bpm, 30.0) / 60.0
-    print(f"Track: {audio_duration_sec:.0f}s = {total_beats:.0f} beats @ {bpm} BPM  (start at beat {start_offset_beats:.1f})")
-
-    # ── Init KV-cache ──
-    model.init_kv_cache(batch_size=1, max_len=max_tokens + 1, enc_out=aud)
-
-    # ── Prefill with BOS token ──
-    tokens = [BOS]
-    pos_cache = [0.0]
-
-    tok_t = torch.tensor([[BOS]], device=device)
-    emb = model.chart_embed(tok_t) + cond  # cond adds batch, tok_t is [1,1]
-    chart_pos = torch.tensor([[0.0]], device=device, dtype=torch.float32)
-
-    x = emb
-    for blk in model.chart_decoder:
-        x = blk(x, enc_out=aud, self_positions=chart_pos,
-                 diff_emb=diff_vec, use_cache=True)
-
-    # ── Autoregressive loop (KV-cached, one token at a time) ──
-    decode_state = DecodeState(
-        bpm=bpm,
-        total_beats=total_beats,
-        start_offset_beats=start_offset_beats,
-        min_division=min_division,
-        max_sim=max_sim,
-        max_duration_beats=max_duration_beats,
-    )
-
-    pbar = tqdm(total=max_tokens, desc="Generating", unit="tok")
-    for step_idx in range(max_tokens):
-        x_last = model.dec_norm(x[:, -1:, :])
-        logits = model.output_head(x_last).squeeze(0).squeeze(0)
-
-        # ── Constraints ──
-        logits[EOS] = float("-inf")
-
-        if decode_state.current_beat >= total_beats:
-            pbar.update(1); pbar.set_postfix(tokens=len(tokens)+1, beat=f"{decode_state.current_beat:.0f}/{total_beats:.0f}", end="track")
-            tokens.append(EOS)
-            break
-
-        logits = decode_state.apply_logits_mask(logits)
-=======
 
     cond = (model.bpm_proj(bpm_t).unsqueeze(1) +
             model.diff_embed(diff_t.squeeze(-1)).unsqueeze(1) +
@@ -468,7 +382,6 @@ def generate_chart(
             logits = logits + type_bias.to(dtype=logits.dtype)
         if config_density_bias_vec is not None:
             logits = logits + config_density_bias_vec.to(dtype=logits.dtype)
->>>>>>> 9d7965c (6)
         if decode_state.can_start_sim() and SIM_BEG < logits.numel():
             logits[SIM_BEG] -= sim_penalty
         if not torch.isfinite(logits).any():
@@ -477,115 +390,6 @@ def generate_chart(
             break
 
         # ── Rest-streak penalty: if last N notes are all rests, suppress RST ──
-<<<<<<< HEAD
-        if rest_streak_penalty > 0 and len(tokens) >= rest_streak_threshold:
-            recent = tokens[-rest_streak_threshold:]
-            # Check if recent tokens are all RST (not counting structural tokens like DUR/SIM etc.)
-            if all(t == RST for t in recent):
-                logits[RST] -= rest_streak_penalty
-
-        next_tok = sample_token(logits, temperature, top_k, top_p,
-                                repetition_penalty=repetition_penalty,
-                                prev_tokens=tokens)
-        tokens.append(next_tok)
-
-        # ── Snap duration ──
-        if len(tokens) >= 4 and tokens[-4] not in (DUR_TOKEN, PAD) and tokens[-3] == DUR_TOKEN:
-            raw_num = ID_TO_DUR_NUM.get(tokens[-2], tokens[-2])
-            raw_den = ID_TO_DUR_DEN.get(next_tok, max(next_tok, 1))
-            beat, subdiv = snap_duration(raw_num, raw_den,
-                                          decode_state.remaining_duration_beats(),
-                                          decode_state.max_duration_beats)
-            tokens[-2], tokens[-1] = DUR_NUM_TO_ID[beat], DUR_DEN_TO_ID[subdiv]
-            next_tok = tokens[-1]
-
-        # ── Record position ──
-        bpm_v = max(bpm, 30.0)
-        time_sec = decode_state.current_beat * 60.0 / bpm_v
-        new_pos = time_sec * AUDIO_FRAME_RATE / model.audio_downsample
-        pos_cache.append(new_pos)
-
-        decode_state.step(next_tok)
-
-        # ── Incremental decoder step (KV-cached) ──
-        tok_t = torch.tensor([[next_tok]], device=device)
-        emb = model.chart_embed(tok_t) + cond
-        chart_pos = torch.tensor([[new_pos]], device=device, dtype=torch.float32)
-
-        x = emb
-        for blk in model.chart_decoder:
-            x = blk(x, enc_out=aud, self_positions=chart_pos,
-                     diff_emb=diff_vec, use_cache=True)
-
-        pbar.update(1)
-        if len(tokens) % 200 == 0:
-            pct = min(100, decode_state.current_beat / total_beats * 100)
-            pbar.set_postfix(beat=f"{decode_state.current_beat:.0f}/{total_beats:.0f}",
-                             pct=f"{pct:.0f}%", div=f"{decode_state.div_value}")
-    pbar.close()
-
-    tokens = sanitize_sim_tokens(tokens, max_sim=max_sim)
-    return clamp_duration_tokens(tokens, total_beats, start_offset_beats, min_division)
-
-
-# ═══════════════════════════════════════════════════════════════════════
-# CLI
-# ═══════════════════════════════════════════════════════════════════════
-
-DIFF_MAP = {"BASIC": 0, "ADVANCED": 1, "EXPERT": 2, "MASTER": 3, "REMASTER": 4}
-
-
-def main():
-    parser = argparse.ArgumentParser(description="Generate maimai chart from audio")
-    parser.add_argument("--checkpoint", type=str, required=True,
-                        help="Path to model checkpoint")
-    parser.add_argument("--audio", type=str, default=None,
-                        help="Path to audio file (mp3/wav)")
-    parser.add_argument("--song-id", type=str, default=None,
-                        help="Song ID in datasets/ (uses datasets/<id>/track.mp3)")
-    parser.add_argument("--bpm", type=float, default=None,
-                        help="BPM (auto-detect from maidata.txt if --song-id)")
-    parser.add_argument("--diff", type=str, default="MASTER",
-                        choices=list(DIFF_MAP.keys()))
-    parser.add_argument("--level", type=float, default=12.0,
-                        help="Target level value")
-    parser.add_argument("--genre", type=int, default=0)
-    parser.add_argument("--max-tokens", type=int, default=4096)
-    parser.add_argument("--temperature", type=float, default=0.8)
-    parser.add_argument("--top-k", type=int, default=50)
-    parser.add_argument("--top-p", type=float, default=0.95)
-    parser.add_argument("--eos-suppress", type=float, default=1.5,
-                        help="Subtract from EOS logit (0=off)")
-    parser.add_argument("--min-division", type=int, default=4,
-                        help="Minimum generated beat division; blocks div_1/div_2 by default")
-    parser.add_argument("--max-duration-beats", type=float, default=4.0,
-                        help="Maximum generated hold/slide duration in beats")
-    parser.add_argument("--max-sim", type=int, default=2,
-                        help="Maximum simultaneous press count")
-    parser.add_argument("--sim-penalty", type=float, default=1.0,
-                        help="Subtract from SIM_BEG logit before constrained sampling")
-    parser.add_argument("--rep-penalty", type=float, default=1.0,
-                        help="Repetition penalty (>1.0=penalize repeats, 1.0=off)")
-    parser.add_argument("--rest-streak-penalty", type=float, default=0.0,
-                        help="Penalize RST when last N tokens are all rests (try 2.0-5.0)")
-    parser.add_argument("--rest-streak-threshold", type=int, default=4,
-                        help="Consecutive RSTs before applying rest-streak-penalty")
-    parser.add_argument("--output", type=str, default=None,
-                        help="Output path for generated maidata.txt")
-    parser.add_argument("--device", type=str, default="cuda")
-    parser.add_argument("--precision", type=str, default="float32",
-                        choices=["float32", "float16", "bfloat16"],
-                        help="Model precision (float16/bfloat16 ≈2x faster on supported GPUs)")
-    parser.add_argument("--compile", action="store_true",
-                        help="Use torch.compile for faster execution (PyTorch 2.0+)")
-    args = parser.parse_args()
-
-    device = torch.device(args.device if torch.cuda.is_available() else "cpu")
-    print(f"Device: {device}")
-
-    # ── Load model ──
-    ckpt = torch.load(args.checkpoint, map_location=device, weights_only=False)
-=======
         if rest_streak_penalty > 0 and len(tokens) >= rest_streak_threshold:
             recent = tokens[-rest_streak_threshold:]
             # Check if recent tokens are all RST (not counting structural tokens like DUR/SIM etc.)
@@ -746,145 +550,10 @@ def main():
 
     # ── Load model ──
     ckpt = torch.load(args.checkpoint, map_location=device, weights_only=False)
->>>>>>> 9d7965c (6)
     config = ckpt.get("config", {})
     if "config_vocab" in config:
         load_config_vocab(config["config_vocab"])
         print(f"Loaded config vocab: total={MaiChartTokenizer.vocab_size}")
-<<<<<<< HEAD
-    model = MaiGenerator(
-        d_model=config.get("d_model", 512),
-        enc_layers=config.get("enc_layers", 6),
-        dec_layers=config.get("dec_layers", 8),
-        heads=config.get("heads", 8),
-        d_ff=config.get("d_ff", 2048),
-        use_moe=config.get("use_moe", True),
-        n_experts=config.get("n_experts", 6),
-        moe_layers=config.get("moe_layers", None),
-    ).to(device)
-    model_state = model.state_dict()
-    filtered_state = {
-        k: v for k, v in ckpt["model_state"].items()
-        if k in model_state and tuple(v.shape) == tuple(model_state[k].shape)
-    }
-    skipped = len(ckpt["model_state"]) - len(filtered_state)
-    incompatible = model.load_state_dict(filtered_state, strict=False)
-    if skipped:
-        print(f"Model warm-start: skipped {skipped} shape-mismatched params")
-    if incompatible.missing_keys:
-        print(f"Model warm-start: initialized {len(incompatible.missing_keys)} new params")
-    if incompatible.unexpected_keys:
-        print(f"Model warm-start: ignored {len(incompatible.unexpected_keys)} checkpoint params")
-    model.eval()
-    print(f"Model loaded (epoch {ckpt.get('epoch', '?')})")
-
-    # ── Precision ──
-    if args.precision != "float32":
-        dt = {"float16": torch.float16, "bfloat16": torch.bfloat16}[args.precision]
-        model = model.to(dtype=dt)
-        print(f"Precision: {args.precision}")
-
-    # ── torch.compile ──
-    if args.compile:
-        try:
-            model = torch.compile(model, mode="reduce-overhead")
-            print("Model compiled with torch.compile (reduce-overhead)")
-        except Exception as e:
-            print(f"torch.compile failed: {e}, continuing without compile")
-
-    # ── Load / tokenize audio ──
-    audio_tok = MaiTrackTokenizer(n_layers=2, device=str(device))
-
-    if args.song_id:
-        audio_path = Path("datasets") / args.song_id / "track.mp3"
-        if not audio_path.exists():
-            print(f"ERROR: {audio_path} not found")
-            return
-        print(f"Audio: {audio_path}")
-        audio_tokens = audio_tok.encode(str(audio_path), add_bos=False, add_eos=False)
-
-        # Auto-detect BPM from maidata
-        if args.bpm is None:
-            mdata = Path("datasets") / args.song_id / "maidata.txt"
-            if mdata.exists():
-                song = parse_maidata_file(str(mdata))
-                bpm = song.bpm if song.bpm > 0 else 150.0
-                print(f"Auto-detected BPM: {bpm}")
-            else:
-                bpm = 150.0
-        else:
-            bpm = args.bpm
-    elif args.audio:
-        print(f"Audio: {args.audio}")
-        audio_tokens = audio_tok.encode(args.audio, add_bos=False, add_eos=False)
-        bpm = args.bpm or 150.0
-    else:
-        print("ERROR: need --audio or --song-id")
-        return
-
-    print(f"Audio tokens: {len(audio_tokens)}")
-
-    # ── Generate ──
-    difficulty = DIFF_MAP[args.diff.upper()]
-    print(f"Params: BPM={bpm}, Diff={args.diff}({difficulty}), Level={args.level}")
-    print(f"Generating (max {args.max_tokens} tokens)...")
-
-    audio_t = torch.tensor([audio_tokens], dtype=torch.long)
-    chart_tokens = generate_chart(
-        model, audio_t, bpm=bpm, difficulty=difficulty,
-        level_value=args.level, genre=args.genre,
-        max_tokens=args.max_tokens,
-        temperature=args.temperature, top_k=args.top_k, top_p=args.top_p,
-        eos_suppress=args.eos_suppress,
-        min_division=args.min_division,
-        max_duration_beats=args.max_duration_beats,
-        max_sim=args.max_sim,
-        sim_penalty=args.sim_penalty,
-        repetition_penalty=args.rep_penalty,
-        rest_streak_penalty=args.rest_streak_penalty,
-        rest_streak_threshold=args.rest_streak_threshold,
-    )
-
-    print(f"Generated {len(chart_tokens)} tokens")
-    audio_duration_sec = len(audio_tokens) / 2 / AUDIO_FRAME_RATE
-    total_beats = audio_duration_sec * bpm / 60.0
-    start_offset_beats = 2.0 * max(bpm, 30.0) / 60.0
-    dur_stats = duration_report(chart_tokens, total_beats, start_offset_beats, args.min_division)
-    print(f"Duration stats: count={dur_stats['durations']} "
-          f"max={dur_stats['max_beats']:.3f} beats overrun={dur_stats['overrun']}")
-    sim_stats = simultaneous_report(chart_tokens, args.max_sim)
-    print(f"Sim stats: groups={sim_stats['groups']} "
-          f"max_count={sim_stats['max_count']} over_limit={sim_stats['over_limit']} "
-          f"first_bad={sim_stats['first_bad']}")
-
-    # ── Decode to human-readable ──
-    chart_tok = MaiChartTokenizer()
-    print(f"\nTokens: {chart_tok.tokens_to_str(chart_tokens, 60)}")
-
-    # Decode to chart
-    decoded = chart_tok.decode(chart_tokens)
-    print(f"\nChart stats: TAP={decoded.tap_count} HOLD={decoded.hold_count} "
-          f"SLIDE={decoded.slide_count} BREAK={decoded.break_count} "
-          f"TOUCH={decoded.touch_count} TOTAL={decoded.note_count}")
-
-    # ── Save ──
-    if args.output:
-        out_path = Path(args.output)
-        # Convert tokens → proper maidata chart text
-        chart_text = tokens_to_maitext(chart_tokens, bpm)
-        lines = [f"&title=Generated Chart",
-                 f"&wholebpm={bpm}",
-                 f"&artist=MaiGenerator",
-                 f"&lv_{difficulty+1}={args.level}",
-                 f"&inote_{difficulty+1}="]
-        lines.append(chart_text)
-        out_path.write_text("\n".join(lines).rstrip("\n"), encoding="utf-8")
-        print(f"\nSaved to {out_path}")
-
-
-if __name__ == "__main__":
-    main()
-=======
     model = MaiGenerator(
         d_model=config.get("d_model", 512),
         enc_layers=config.get("enc_layers", 6),
@@ -1036,4 +705,3 @@ if __name__ == "__main__":
 
 if __name__ == "__main__":
     main()
->>>>>>> 9d7965c (6)

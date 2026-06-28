@@ -71,11 +71,7 @@ class ChartGrammarState:
 
     def __post_init__(self) -> None:
         self.allowed_div_tokens = {
-<<<<<<< HEAD
-            div_id for div_id, div_value in DIV_MAP.items()
-=======
             div_id for div_id, div_value in ID_TO_DIV.items()
->>>>>>> 9d7965c (6)
             if div_value >= self.min_division
         }
 

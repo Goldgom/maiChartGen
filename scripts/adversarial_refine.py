@@ -144,7 +144,6 @@ def generate_from_dataset(
         pos_cache = [0.0]
         current_beat = 0.0
         skip_beat = 0
-<<<<<<< HEAD
         audio_sec = audio_t.shape[1] / 2 / AUDIO_FRAME_RATE
         audio_beats = audio_sec * bpm / 60.0 * 1.15
         max_sim = 2
@@ -178,41 +177,6 @@ def generate_from_dataset(
             next_tok = sample_token(logits, temperature)
             tokens.append(next_tok)
 
-=======
-        audio_sec = audio_t.shape[1] / 2 / AUDIO_FRAME_RATE
-        audio_beats = audio_sec * bpm / 60.0 * 1.15
-        max_sim = 2
-        sim_state, sim_count, sim_seen = 0, 0, 0
-        slide_group_active = False
-
-        for _ in range(max_tokens):
-            tok_t = torch.tensor([tokens], device=device)
-            emb = model.chart_embed(tok_t) + cond
-            chart_pos = torch.tensor([pos_cache], device=device, dtype=torch.float32)
-
-            x = emb
-            for blk in model.chart_decoder:
-                x = blk(x, enc_out=aud, self_positions=chart_pos, diff_emb=diff_vec)
-            x = model.dec_norm(x)
-            logits = model.output_head(x[:, -1:, :]).squeeze(0).squeeze(0)
-
-            if current_beat < audio_beats * 0.6:
-                logits[EOS] = float("-inf")
-            elif current_beat < audio_beats:
-                logits[EOS] -= 30
-            else:
-                logits[EOS] += 100.0
-                logits[19:55] -= 50.0
-            if sim_state == 1:
-                for t in range(max_sim + 1, 32):
-                    logits[t] -= 100.0
-            elif sim_state == 2 and sim_seen >= sim_count:
-                logits[SIM_END] += 100.0
-
-            next_tok = sample_token(logits, temperature)
-            tokens.append(next_tok)
-
->>>>>>> 9d7965c (6)
             bpm_v = max(bpm, 30.0)
             pos_cache.append(current_beat * 60.0 / bpm_v * AUDIO_FRAME_RATE / model.audio_downsample)
 
@@ -238,21 +202,14 @@ def generate_from_dataset(
                 sim_state = 1
             elif sim_state == 1:
                 sim_count = min(next_tok, max_sim)
-<<<<<<< HEAD
                 sim_seen = 0
                 sim_state = 2 if sim_count > 0 else 0
             elif sim_state == 2:
-=======
-                sim_seen = 0
-                sim_state = 2 if sim_count > 0 else 0
-            elif sim_state == 2:
->>>>>>> 9d7965c (6)
                 sim_state = 0 if next_tok in (SIM_END, EOS) else sim_state
                 if sim_state == 2:
                     sim_seen += 1
 
         # Decode
-<<<<<<< HEAD
         chart_text = tokens_to_maitext(tokens, bpm)
         full_chart = f"&wholebpm={bpm}\n&inote_{diff+1}=\n{chart_text}"
 
@@ -376,128 +333,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-=======
-        chart_text = tokens_to_maitext(tokens, bpm)
-        full_chart = f"&wholebpm={bpm}\n&inote_{diff+1}=\n{chart_text}"
-
-        results.append({
-            "song_id": sample.get("song_id", "?"),
-            "bpm": bpm, "difficulty": diff, "level": lv,
-            "tokens": tokens,
-            "chart_text": full_chart,
-            "num_tokens": len(tokens),
-        })
-
-    return results
-
-
-# ═══════════════════════════════════════════════════════════════════════
-# Main
-# ═══════════════════════════════════════════════════════════════════════
-
-def main():
-    parser = argparse.ArgumentParser(description="Adversarial refinement with MaiMuriDX")
-    parser.add_argument("--checkpoint", type=str, required=True)
-    parser.add_argument("--split", type=str, default="val", choices=["train", "val"])
-    parser.add_argument("--max-songs", type=int, default=0, help="0=all")
-    parser.add_argument("--temperature", type=float, default=0.8)
-    parser.add_argument("--output-dir", type=str, default="datasets/.refine_cache")
-    parser.add_argument("--device", type=str, default="cuda")
-    args = parser.parse_args()
-
-    device = torch.device(args.device if torch.cuda.is_available() else "cpu")
-    out_dir = Path(args.output_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-
-    # Load model
-    print(f"Loading checkpoint: {args.checkpoint}")
-    ckpt = torch.load(args.checkpoint, map_location=device, weights_only=False)
-    config = ckpt.get("config", {})
-    model = MaiGenerator(
-        d_model=config.get("d_model", 512), enc_layers=config.get("enc_layers", 6),
-        dec_layers=config.get("dec_layers", 8), heads=config.get("heads", 8),
-        d_ff=config.get("d_ff", 2048),
-        use_moe=config.get("use_moe", True), n_experts=config.get("n_experts", 6),
-        moe_layers=config.get("moe_layers", None),
-    ).to(device)
-    model.load_state_dict(ckpt["model_state"])
-    model.eval()
-    print(f"Model loaded (epoch {ckpt.get('epoch', '?')})")
-
-    # Load dataset
-    cfg = DEFAULT_CONFIG.copy()
-    ds = MaiTrainingDataset(cfg, args.split)
-    print(f"Dataset: {len(ds)} samples")
-
-    # Generate
-    results = generate_from_dataset(
-        model, ds, None, device,
-        max_tokens=2048, temperature=args.temperature,
-        max_songs=args.max_songs,
-    )
-    print(f"Generated {len(results)} charts")
-
-    # Validate
-    violation_counts = []
-    clean_tokens = []
-
-    for r in tqdm(results, desc="Validating"):
-        v = validate_chart(r["chart_text"])
-        n_violations = len(v["static"]) + len(v["dynamic"])
-        r["violations"] = n_violations
-        r["violation_types"] = {
-            "static": [x.get("type", "?") for x in v["static"]],
-            "dynamic": [x.get("type", "?") for x in v["dynamic"]],
-        }
-        violation_counts.append(n_violations)
-
-        if n_violations == 0:
-            clean_tokens.append({
-                "song_id": r["song_id"],
-                "tokens": r["tokens"],
-                "bpm": r["bpm"],
-                "difficulty": r["difficulty"],
-                "level": r["level"],
-            })
-
-    # Report
-    print(f"\n{'='*50}")
-    print(f"Violation Summary ({len(results)} charts)")
-    print(f"{'='*50}")
-    print(f"  Clean (0 violations):  {sum(1 for v in violation_counts if v == 0)}")
-    print(f"  Minor (1-5):           {sum(1 for v in violation_counts if 1 <= v <= 5)}")
-    print(f"  Moderate (6-20):       {sum(1 for v in violation_counts if 6 <= v <= 20)}")
-    print(f"  Severe (>20):          {sum(1 for v in violation_counts if v > 20)}")
-    print(f"  Avg violations/chart:  {np.mean(violation_counts):.1f}")
-
-    # Show top violation types
-    all_types = {}
-    for r in results:
-        for t in r["violation_types"]["static"]:
-            all_types[t] = all_types.get(t, 0) + 1
-        for t in r["violation_types"]["dynamic"]:
-            all_types[t] = all_types.get(t, 0) + 1
-    print(f"\n  Top violation types:")
-    for t, c in sorted(all_types.items(), key=lambda x: -x[1])[:10]:
-        print(f"    {t}: {c}")
-
-    # Save clean tokens for retraining
-    clean_path = out_dir / f"clean_{args.split}.json"
-    clean_path.write_text(json.dumps(clean_tokens, ensure_ascii=False))
-    print(f"\n  Clean charts saved: {clean_path} ({len(clean_tokens)} samples)")
-
-    # Save full report
-    report_path = out_dir / f"report_{args.split}.json"
-    report = [{
-        "song_id": r["song_id"], "bpm": r["bpm"],
-        "difficulty": r["difficulty"], "level": r["level"],
-        "num_tokens": r["num_tokens"], "violations": r["violations"],
-        "violation_types": r["violation_types"],
-    } for r in results]
-    report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2))
-    print(f"  Report saved: {report_path}")
-
-
-if __name__ == "__main__":
-    main()
->>>>>>> 9d7965c (6)

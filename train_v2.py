@@ -38,7 +38,6 @@ from train import (
 from tokenizer import export_config_vocab
 from constrained_decode import DecodeState, snap_duration, clamp_duration_tokens, sanitize_sim_tokens
 from Tokenizer.MaiTrackTokenizer import MaiTrackTokenizer
-<<<<<<< HEAD
 
 # ═══════════════════════════════════════════════════════════════════════
 # MaiMuriDX wrapper
@@ -69,38 +68,6 @@ def validate_with_maimuridx(simai_text: str) -> tuple[int, list[str]]:
 
     types = [x.get("type", "?") for x in static] + \
             [x.get("type", "?") for x in judge.muri_record_list]
-=======
-
-# ═══════════════════════════════════════════════════════════════════════
-# MaiMuriDX wrapper
-# ═══════════════════════════════════════════════════════════════════════
-
-def validate_with_maimuridx(simai_text: str) -> tuple[int, list[str]]:
-    """Returns (violation_count, violation_types)."""
-    from majparse import SimaiParser, NoteActionConverter
-    from judge import JudgeManager, StaticMuriChecker
-    from slides import init as init_slides
-    init_slides()
-
-    try:
-        chart = SimaiParser.parse_simai_chart(simai_text, 0.0)
-    except Exception:
-        return 999, ["parse_error"]
-
-    total = len(chart)
-    if total == 0:
-        return 0, []
-
-    actions = NoteActionConverter.generate_action(chart)
-    static = StaticMuriChecker.check(chart)
-    judge = JudgeManager()
-    judge.load_chart(chart, actions)
-    while judge.note_pointer < total or len(judge.active_notes) > 0:
-        judge.tick(1)
-
-    types = [x.get("type", "?") for x in static] + \
-            [x.get("type", "?") for x in judge.muri_record_list]
->>>>>>> 9d7965c (6)
     return len(types), types
 
 
@@ -239,7 +206,6 @@ def unlikelihood_loss(logits: torch.Tensor, targets: torch.Tensor, mask: torch.T
     bad_probs = probs.gather(-1, targets.unsqueeze(-1)).squeeze(-1)
     loss = -torch.log1p(-bad_probs.clamp(max=1.0 - 1e-5))
     return loss[mask].mean()
-<<<<<<< HEAD
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -247,20 +213,10 @@ def unlikelihood_loss(logits: torch.Tensor, targets: torch.Tensor, mask: torch.T
 # ═══════════════════════════════════════════════════════════════════════
 
 @torch.no_grad()
-=======
-
-
-# ═══════════════════════════════════════════════════════════════════════
-# Chart generation (same as inference.py but returns tokens only)
-# ═══════════════════════════════════════════════════════════════════════
-
-@torch.no_grad()
->>>>>>> 9d7965c (6)
 def generate_chart_tokens(model, audio_tokens, bpm, difficulty, level, genre,
                           device, max_tokens=4096, min_division=4,
                           max_duration_beats=4.0, max_sim=2,
                           sim_penalty=1.0) -> list[int]:
-<<<<<<< HEAD
     """Generate chart tokens. Engine-determined EOS (model never generates it)."""
     from inference import sample_token
 
@@ -292,39 +248,6 @@ def generate_chart_tokens(model, audio_tokens, bpm, difficulty, level, genre,
             model.level_proj(level_t).unsqueeze(1) +
             model.genre_embed(genre_t.squeeze(-1)).unsqueeze(1))
 
-=======
-    """Generate chart tokens. Engine-determined EOS (model never generates it)."""
-    from inference import sample_token
-
-    audio_t = audio_tokens.unsqueeze(0).to(device) if audio_tokens.dim() == 1 else audio_tokens.to(device)
-    ml = model.audio_pos_embed.num_embeddings
-    if audio_t.shape[1] > ml:
-        audio_t = audio_t[:, :ml]
-
-    T_aud = audio_t.shape[1]
-    aud = model.audio_embed(audio_t)
-    aud = aud + model.audio_pos_embed(torch.arange(T_aud, device=device).unsqueeze(0))
-    if model.audio_downsample > 1:
-        aud = aud.transpose(1, 2); aud = model.audio_down(aud); aud = aud.transpose(1, 2)
-        T_aud = aud.shape[1]
-    aud = model.dropout(aud)
-    aud_pos = torch.arange(T_aud, device=device, dtype=torch.float32)
-    for blk in model.audio_encoder:
-        aud = blk(aud, positions=aud_pos)
-    aud = model.enc_norm(aud)
-
-    bpm_t = torch.tensor([[bpm]], device=device, dtype=torch.float32)
-    diff_t = torch.tensor([[difficulty]], device=device)
-    level_t = torch.tensor([[level]], device=device, dtype=torch.float32)
-    genre_t = torch.tensor([[genre]], device=device)
-    diff_vec = model.diff_embed(diff_t.squeeze(-1))
-
-    cond = (model.bpm_proj(bpm_t).unsqueeze(1) +
-            model.diff_embed(diff_t.squeeze(-1)).unsqueeze(1) +
-            model.level_proj(level_t).unsqueeze(1) +
-            model.genre_embed(genre_t.squeeze(-1)).unsqueeze(1))
-
->>>>>>> 9d7965c (6)
     tokens = [BOS]
     pos_cache = [0.0]
     start_offset_beats = 2.0 * max(bpm, 30.0) / 60.0
@@ -342,7 +265,6 @@ def generate_chart_tokens(model, audio_tokens, bpm, difficulty, level, genre,
     for _ in range(max_tokens):
         # Event-based representation: holds/slides are declared once with DUR.
         step_tokens = list(tokens)
-<<<<<<< HEAD
 
         tok_t = torch.tensor([step_tokens], device=device)
         emb = model.chart_embed(tok_t) + cond
@@ -354,19 +276,6 @@ def generate_chart_tokens(model, audio_tokens, bpm, difficulty, level, genre,
         for blk in model.chart_decoder:
             x = blk(x, enc_out=aud, self_positions=chart_pos, diff_emb=diff_vec)
         x = model.dec_norm(x)
-=======
-
-        tok_t = torch.tensor([step_tokens], device=device)
-        emb = model.chart_embed(tok_t) + cond
-        n_pos = len(step_tokens)
-        chart_pos = torch.tensor([pos_cache + [pos_cache[-1]] * (n_pos - len(pos_cache))],
-                                 device=device, dtype=torch.float32)
-
-        x = emb
-        for blk in model.chart_decoder:
-            x = blk(x, enc_out=aud, self_positions=chart_pos, diff_emb=diff_vec)
-        x = model.dec_norm(x)
->>>>>>> 9d7965c (6)
         logits = model.output_head(x[:, -1:, :]).squeeze(0).squeeze(0)
 
         logits[EOS] = float("-inf")
@@ -400,7 +309,6 @@ def generate_chart_tokens(model, audio_tokens, bpm, difficulty, level, genre,
 
     tokens = sanitize_sim_tokens(tokens, max_sim=max_sim)
     return clamp_duration_tokens(tokens, total_beats, start_offset_beats, min_division)
-<<<<<<< HEAD
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -424,46 +332,15 @@ def adversarial_pass(model, ds, cfg, device, n_samples=40):
             lv = float(s["level_value"]) if isinstance(s["level_value"], (int, float)) else float(s["level_value"][0])
             gn = int(s["genre"]) if isinstance(s["genre"], (int, float)) else int(s["genre"][0])
 
-=======
-
-
-# ═══════════════════════════════════════════════════════════════════════
-# Adversarial validation pass
-# ═══════════════════════════════════════════════════════════════════════
-
-def adversarial_pass(model, ds, cfg, device, n_samples=40):
-    """Generate N charts, validate, return (clean_tokens, violated_tokens, stats)."""
-    model.eval()
-    clean = []
-    violated = []
-    violations = []
-
-    samples = random.sample(ds.samples, min(n_samples, len(ds.samples)))
-
-    for s in tqdm(samples, desc="  Validating", leave=False):
-        try:
-            at = torch.load(Path(cfg["cache_dir"]) / s["audio_file"], weights_only=True)
-            bpm = float(s["bpm"]) if isinstance(s["bpm"], (int, float)) else float(s["bpm"][0])
-            diff = int(s["difficulty"]) if isinstance(s["difficulty"], (int, float)) else int(s["difficulty"][0])
-            lv = float(s["level_value"]) if isinstance(s["level_value"], (int, float)) else float(s["level_value"][0])
-            gn = int(s["genre"]) if isinstance(s["genre"], (int, float)) else int(s["genre"][0])
-
->>>>>>> 9d7965c (6)
             gen_tokens = generate_chart_tokens(
                 model, at, bpm, diff, lv, gn, device,
                 max_duration_beats=cfg.get("max_duration_beats", 4.0),
                 max_sim=cfg.get("max_sim", 2),
                 sim_penalty=cfg.get("sim_penalty", 1.0),
             )
-<<<<<<< HEAD
             simai = f"&wholebpm={bpm}\n&inote_{diff+1}=\n{tokens_to_maitext(gen_tokens, bpm)}"
             n_v, v_types = validate_with_maimuridx(simai)
 
-=======
-            simai = f"&wholebpm={bpm}\n&inote_{diff+1}=\n{tokens_to_maitext(gen_tokens, bpm)}"
-            n_v, v_types = validate_with_maimuridx(simai)
-
->>>>>>> 9d7965c (6)
             violations.append(n_v)
             base_entry = {
                 "audio_file": s["audio_file"],
@@ -482,7 +359,6 @@ def adversarial_pass(model, ds, cfg, device, n_samples=40):
                     "violations": v_types,
                     "violation_count": n_v,
                 })
-<<<<<<< HEAD
         except Exception:
             violations.append(999)
 
@@ -503,28 +379,6 @@ def adversarial_pass(model, ds, cfg, device, n_samples=40):
 # Training with cyclic adversarial penalty
 # ═══════════════════════════════════════════════════════════════════════
 
-=======
-        except Exception:
-            violations.append(999)
-
-    stats = {
-        "clean": sum(1 for v in violations if v == 0),
-        "total": len(violations),
-        "avg_v": np.mean([v for v in violations if v < 999]) if violations else 0,
-        "top_types": {},
-    }
-    for vi in violated:
-        for t in vi.get("violations", []):
-            stats["top_types"][t] = stats["top_types"].get(t, 0) + 1
-
-    return clean, violated, stats
-
-
-# ═══════════════════════════════════════════════════════════════════════
-# Training with cyclic adversarial penalty
-# ═══════════════════════════════════════════════════════════════════════
-
->>>>>>> 9d7965c (6)
 def replay_ce_loss(model, entry: dict, cfg: dict, dev: torch.device,
                    dtype: torch.dtype, use_amp: bool) -> torch.Tensor | None:
     tokens = entry.get("tokens", [])
@@ -569,7 +423,6 @@ def violation_unlikelihood(model, entry: dict, cfg: dict, dev: torch.device,
 def train_epoch(model, loader, opt, sch, scaler, cfg, dev, dtype,
                 memory: HardExampleMemory, adv_weight: float):
     """Training epoch with clean replay and localized violation unlikelihood."""
-<<<<<<< HEAD
     model.train()
     tl = 0.0; tt = 0; st = time.time()
 
@@ -579,17 +432,6 @@ def train_epoch(model, loader, opt, sch, scaler, cfg, dev, dtype,
         lv = batch["level_value"].to(dev); gn = batch["genre"].to(dev)
         ci, ct = c[:, :-1], c[:, 1:]
 
-=======
-    model.train()
-    tl = 0.0; tt = 0; st = time.time()
-
-    for step, batch in enumerate(tqdm(loader, desc=f"  Train")):
-        a = batch["audio_tokens"].to(dev); c = batch["chart_tokens"].to(dev)
-        bp = batch["bpm"].to(dev); df = batch["difficulty"].to(dev)
-        lv = batch["level_value"].to(dev); gn = batch["genre"].to(dev)
-        ci, ct = c[:, :-1], c[:, 1:]
-
->>>>>>> 9d7965c (6)
         use_amp = cfg["dtype"] in ("float16", "bfloat16")
         with torch.amp.autocast("cuda", dtype=dtype, enabled=use_amp):
             outputs = model(a, ci, bp, df, lv, gn, return_aux=True, return_hidden=True)
@@ -616,7 +458,6 @@ def train_epoch(model, loader, opt, sch, scaler, cfg, dev, dtype,
                         loss = loss + adv_weight * adv_loss
 
         loss = loss / cfg["grad_accum_steps"]
-<<<<<<< HEAD
 
         scaler.scale(loss).backward()
         if (step + 1) % cfg["grad_accum_steps"] == 0:
@@ -625,16 +466,6 @@ def train_epoch(model, loader, opt, sch, scaler, cfg, dev, dtype,
             scaler.step(opt); scaler.update(); opt.zero_grad(); sch.step()
 
         n = (ct != PAD).sum().item(); tl += loss.item() * cfg["grad_accum_steps"] * n; tt += n
-=======
-
-        scaler.scale(loss).backward()
-        if (step + 1) % cfg["grad_accum_steps"] == 0:
-            scaler.unscale_(opt)
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            scaler.step(opt); scaler.update(); opt.zero_grad(); sch.step()
-
-        n = (ct != PAD).sum().item(); tl += loss.item() * cfg["grad_accum_steps"] * n; tt += n
->>>>>>> 9d7965c (6)
         if step % cfg["log_interval"] == 0:
             extras = ""
             if adv_loss_value is not None:
@@ -643,17 +474,10 @@ def train_epoch(model, loader, opt, sch, scaler, cfg, dev, dtype,
                 extras += f" clean={clean_loss_value:.3f}"
             print(f"  step={step:5d} loss={tl/max(1,tt):.4f} ppl={np.exp(tl/max(1,tt)):.1f} "
                   f"lr={sch.get_last_lr()[0]:.2e} tok/s={tt/max(1,time.time()-st):.0f}{extras}")
-<<<<<<< HEAD
     return tl / max(1, tt)
 
 
 @torch.no_grad()
-=======
-    return tl / max(1, tt)
-
-
-@torch.no_grad()
->>>>>>> 9d7965c (6)
 def validate_epoch(model, loader, cfg, dev):
     model.eval(); tl = 0.0; tt = 0
     for batch in tqdm(loader, desc="  Val"):
@@ -665,7 +489,6 @@ def validate_epoch(model, loader, cfg, dev):
         loss = compute_loss(outputs, ct, cfg, model=model)
         n = (ct != PAD).sum().item(); tl += loss.item() * n; tt += n
     return tl / max(1, tt)
-<<<<<<< HEAD
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -676,18 +499,6 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--epochs", type=int, default=20)
     parser.add_argument("--batch_size", type=int, default=4)
-=======
-
-
-# ═══════════════════════════════════════════════════════════════════════
-# Main
-# ═══════════════════════════════════════════════════════════════════════
-
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--epochs", type=int, default=20)
-    parser.add_argument("--batch_size", type=int, default=4)
->>>>>>> 9d7965c (6)
     parser.add_argument("--cycle", type=int, default=5, help="Adversarial check every N epochs")
     parser.add_argument("--adv-weight", type=float, default=0.02, help="Violation unlikelihood strength")
     parser.add_argument("--adv-every", type=int, default=50, help="Apply violation replay every N steps")
@@ -708,19 +519,11 @@ def main():
                         help="Run one MaiMuriDX adversarial check, update memory, then exit")
     parser.add_argument("--resume", type=str, default=None)
     parser.add_argument("--quick", action="store_true")
-<<<<<<< HEAD
     args = parser.parse_args()
 
     cfg = DEFAULT_CONFIG.copy()
     cfg["max_epochs"] = args.epochs
     cfg["batch_size"] = args.batch_size
-=======
-    args = parser.parse_args()
-
-    cfg = DEFAULT_CONFIG.copy()
-    cfg["max_epochs"] = args.epochs
-    cfg["batch_size"] = args.batch_size
->>>>>>> 9d7965c (6)
     cfg["cycle"] = args.cycle
     cfg["adv_weight"] = args.adv_weight
     cfg["adv_every"] = args.adv_every
@@ -736,7 +539,6 @@ def main():
     cfg["sim_penalty"] = args.sim_penalty
 
     set_seed(cfg["seed"])
-<<<<<<< HEAD
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     dtype = {"bfloat16": torch.bfloat16, "float16": torch.float16, "float32": torch.float32}[cfg["dtype"]]
     print(f"Device: {dev}  dtype: {cfg['dtype']}  cycle={cfg['cycle']}  adv_weight={cfg['adv_weight']}")
@@ -777,48 +579,6 @@ def main():
     start_epoch = 1; best = float("inf")
     if args.resume and os.path.isfile(args.resume):
         ck = torch.load(args.resume, map_location=dev, weights_only=False)
-=======
-    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    dtype = {"bfloat16": torch.bfloat16, "float16": torch.float16, "float32": torch.float32}[cfg["dtype"]]
-    print(f"Device: {dev}  dtype: {cfg['dtype']}  cycle={cfg['cycle']}  adv_weight={cfg['adv_weight']}")
-
-    if dev.type == "cuda":
-        torch.cuda.empty_cache()
-        os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
-
-    Path(cfg["checkpoint_dir"]).mkdir(exist_ok=True)
-
-    tr_ds = MaiTrainingDataset(cfg, "train", args.quick)
-    vl_ds = MaiTrainingDataset(cfg, "val", args.quick)
-    tr_ld = DataLoader(tr_ds, cfg["batch_size"], shuffle=True, collate_fn=collate_fn,
-                       num_workers=cfg["num_workers"], pin_memory=True)
-    vl_ld = DataLoader(vl_ds, cfg["batch_size"], collate_fn=collate_fn,
-                       num_workers=cfg["num_workers"], pin_memory=True)
-    print(f"Train: {len(tr_ds)}  Val: {len(vl_ds)}")
-
-    model = MaiGenerator(
-        d_model=cfg["d_model"], enc_layers=cfg["enc_layers"], dec_layers=cfg["dec_layers"],
-        heads=cfg["heads"], d_ff=cfg["d_ff"], dropout=cfg["dropout"],
-        audio_downsample=cfg["audio_downsample"],
-        use_moe=cfg.get("use_moe", True), n_experts=cfg.get("n_experts", 6),
-        moe_layers=cfg.get("moe_layers", None),
-    ).to(dev)
-    if cfg["grad_checkpoint"]:
-        model._grad_ckpt = True
-
-    n_params = sum(p.numel() for p in model.parameters()) / 1e6
-    print(f"Params: {n_params:.1f}M")
-
-    opt = torch.optim.AdamW(model.parameters(), lr=cfg["learning_rate"],
-                             weight_decay=cfg["weight_decay"], betas=(0.9, 0.95))
-    steps = (len(tr_ld) // cfg["grad_accum_steps"]) * cfg["max_epochs"]
-    sch = lr_scheduler(opt, cfg, steps)
-    scaler = torch.amp.GradScaler("cuda", enabled=(cfg["dtype"] == "float16"))
-
-    start_epoch = 1; best = float("inf")
-    if args.resume and os.path.isfile(args.resume):
-        ck = torch.load(args.resume, map_location=dev, weights_only=False)
->>>>>>> 9d7965c (6)
         model_state = model.state_dict()
         filtered_state = {
             k: v for k, v in ck["model_state"].items()
@@ -838,17 +598,10 @@ def main():
             scaler.load_state_dict(ck.get("scaler_state", {}))
         else:
             print("  Optimizer/scheduler not restored because model structure changed")
-<<<<<<< HEAD
         start_epoch = ck["epoch"] + 1
         best = ck.get("val_loss", float("inf"))
         print(f"Resumed from epoch {ck['epoch']}")
 
-=======
-        start_epoch = ck["epoch"] + 1
-        best = ck.get("val_loss", float("inf"))
-        print(f"Resumed from epoch {ck['epoch']}")
-
->>>>>>> 9d7965c (6)
     memory = HardExampleMemory(cfg["memory_path"], max_entries=cfg["memory_max"])
     print(f"Hard-example memory: {cfg['memory_path']} ({len(memory.entries)} loaded)")
     adv_weight = 0.0  # no penalty until first adversarial pass
@@ -868,15 +621,9 @@ def main():
         return
 
     for ep in range(start_epoch, cfg["max_epochs"] + 1):
-<<<<<<< HEAD
         # ── Adversarial checkpoint ──
         if (ep - 1) % cfg["cycle"] == 0 and ep > 1:
             print(f"\n{'='*50}")
-=======
-        # ── Adversarial checkpoint ──
-        if (ep - 1) % cfg["cycle"] == 0 and ep > 1:
-            print(f"\n{'='*50}")
->>>>>>> 9d7965c (6)
             print(f"🛡️  Adversarial check at epoch {ep-1}")
             print(f"{'='*50}")
             clean, violated, stats = adversarial_pass(model, vl_ds, cfg, dev, n_samples=cfg["adv_samples"])
@@ -892,20 +639,13 @@ def main():
         # ── Train ──
         print(f"\n─── Epoch {ep}/{cfg['max_epochs']} ───")
         tl = train_epoch(model, tr_ld, opt, sch, scaler, cfg, dev, dtype, memory, adv_weight)
-<<<<<<< HEAD
         vl = validate_epoch(model, vl_ld, cfg, dev)
         print(f"  Train loss={tl:.4f}  Val loss={vl:.4f}  ppl={np.exp(vl):.1f}")
 
-=======
-        vl = validate_epoch(model, vl_ld, cfg, dev)
-        print(f"  Train loss={tl:.4f}  Val loss={vl:.4f}  ppl={np.exp(vl):.1f}")
-
->>>>>>> 9d7965c (6)
         ck = {"epoch": ep, "model_state": model.state_dict(),
               "optimizer_state": opt.state_dict(), "scheduler_state": sch.state_dict(),
               "config": {**cfg, "config_vocab": export_config_vocab()},
               "train_loss": tl, "val_loss": vl}
-<<<<<<< HEAD
         if ep % cfg["save_interval"] == 0:
             torch.save(ck, f"{cfg['checkpoint_dir']}/epoch_{ep:03d}.pt")
         if vl < best:
@@ -918,17 +658,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-=======
-        if ep % cfg["save_interval"] == 0:
-            torch.save(ck, f"{cfg['checkpoint_dir']}/epoch_{ep:03d}.pt")
-        if vl < best:
-            best = vl
-            torch.save(ck, f"{cfg['checkpoint_dir']}/best.pt")
-            print(f"  ★ New best! val_loss={vl:.4f}")
-
-    print(f"\nDone. Best val_loss={best:.4f}")
-
-
-if __name__ == "__main__":
-    main()
->>>>>>> 9d7965c (6)
