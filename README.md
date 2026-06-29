@@ -6,6 +6,10 @@
 
 **KV-Cache 高速推理 | 密度引导采样 | 多 note 类型偏置控制 | Config Token 体系**
 
+- 模型下载
+    通过网盘分享的文件：best.pt
+    链接: https://pan.baidu.com/s/1WXTmCchDQSm6obVyy9vaDw?pwd=pjsk 提取码: pjsk
+
 ## 项目结构
 
 ```
@@ -13,6 +17,7 @@ maiGenerator/
 ├── model.py                  # 模型定义 (MaiGenerator, KV-cache)
 ├── train.py                  # 训练脚本 (bf16 + AMP + grad checkpoint)
 ├── inference.py              # 推理/生成脚本 (含采样引导)
+├── web_server.py             # Web 界面 (参数调节 + 可视化)
 ├── tokenizer.py              # 谱面分词器 (0-255 基础 + 256+ Config 扩展)
 ├── grammar.py                # 硬语法约束 (ChartGrammarState)
 ├── constrained_decode.py     # 约束解码状态机 (DecodeState)
@@ -26,7 +31,11 @@ maiGenerator/
 │   └── MaiTrackTokenizer.py  # EnCodec 音频分词器 (2-layer RVQ)
 ├── datasets/                 # 歌曲数据 (maidata.txt + track.mp3)
 ├── checkpoints/              # 模型检查点
-└── test/                     # 推理测试用例
+├── test/                     # 推理测试用例
+├── docs/                     # 文档
+├── scripts/                  # 工具脚本
+├── third_party/              # 第三方: MajdataView (WebGL + 源码)
+└── web_outputs/              # Web 服务器生成结果缓存
 ```
 
 ## 模型架构
@@ -168,6 +177,51 @@ python inference.py \
     --bpm 150 --diff MASTER --level 12.0 \
     --temperature 0.8 --output "maidata.txt"
 ```
+
+#### Web 界面（推荐）
+
+```bash
+pip install flask
+python web_server.py --port 5000
+# 浏览器访问 http://127.0.0.1:5000
+```
+
+提供完整的参数调节面板、一键生成、谱面统计、MajdataView 可视化预览。
+
+##### 启动参数
+
+| 参数 | 默认值 | 说明 |
+|------|--------|------|
+| `--checkpoint` | `checkpoints/best.pt` | 模型检查点路径 |
+| `--port` | `5000` | 服务端口 |
+| `--host` | `127.0.0.1` | 绑定地址（`0.0.0.0` 允许局域网访问） |
+| `--device` | `cuda` | 推理设备 |
+| `--precision` | `float32` | 推理精度（`float16`/`bfloat16` ≈ 2x 加速） |
+
+##### 功能概览
+
+| 功能 | 说明 |
+|------|------|
+| 🎵 拖拽上传 | 支持 MP3/WAV 拖拽或点击上传 |
+| 🎯 基础参数 | BPM、难度（BASIC~ReMASTER）、定数 |
+| 🎲 采样控制 | Temperature、Top-K、Top-P 滑块实时调节 |
+| 📊 密度引导 | Density Bias、目标 Note 数、Config Density Bias |
+| 🎼 类型偏置 | 独立调节 TAP / HOLD / SLIDE / BREAK / TOUCH 偏好 |
+| 🛡 约束控制 | Break Penalty、Max Break Ratio、Sim Penalty、Max Tokens |
+| ⚡ 预设系统 | 一键切换 MASTER 13+ / EXPERT 12 / ReMASTER 14 / 高密度 / 滑星多 |
+| 📝 谱面预览 | 生成后实时显示 maidata.txt 文本 + note 统计（TAP/HOLD/SLIDE/BREAK/TOUCH/TOTAL） |
+| 🎮 MajdataView | 内嵌 WebGL 可视化，谱面自动注入，无需手动拖文件 |
+| 📥 下载 | 一键下载生成的 maidata.txt + 音频文件 |
+
+##### 使用流程
+
+1. 启动 `python web_server.py`
+2. 打开浏览器访问 `http://127.0.0.1:5000`
+3. 拖入或选择 MP3/WAV 音频文件
+4. 调节参数（或使用预设一键配置）
+5. 点击"生成谱面"，等待进度条完成
+6. 在"谱面预览"标签查看文本谱面和统计数据
+7. 切换到"MajdataView"标签查看 WebGL 可视化（文件自动注入）
 
 #### 推荐参数（高质量 MASTER 谱面）
 

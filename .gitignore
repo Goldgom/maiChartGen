@@ -7,3 +7,6 @@ checkpoints
 *.mp3
 *.pkl
 test
+web_outputs
+third_party
+test
