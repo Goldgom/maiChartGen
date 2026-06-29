@@ -10,6 +10,14 @@
     通过网盘分享的文件：best.pt
     链接: https://pan.baidu.com/s/1WXTmCchDQSm6obVyy9vaDw?pwd=pjsk 提取码: pjsk
 
+## 演示
+
+**MASTER 13.5|Doctor who | BPM 66(实际生成使用了132以取得更好的效果)**
+
+<video src="docs/out.mp4" controls width="100%"></video>
+
+> 示例谱面由 MaiGenerator 生成，MajdataView 渲染。
+
 ## 项目结构
 
 ```
