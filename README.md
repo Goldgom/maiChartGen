@@ -12,11 +12,11 @@
 
 ## 演示
 
-**MASTER 13.5|Doctor who | BPM 66(实际生成使用了132以取得更好的效果)**
+**MASTER 13.5 | Doctor Who | BPM 66 (实际生成使用 132 以取得更好效果)**
 
 <video src="docs/out.mp4" controls width="100%"></video>
 
-> 示例谱面由 MaiGenerator 生成，MajdataView 渲染。
+> 示例谱面由 MaiGenerator 生成，MajdataView 渲染。如视频无法加载，[点击此处直接播放](docs/out.mp4)。
 
 ## 项目结构
 
